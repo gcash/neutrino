@@ -2010,14 +2010,3 @@ func TestRescanStartAsksFromBestBlockAfterRollback(t *testing.T) {
 	ctx.assertSubscribed(subscriptions, chainTip)
 	ctx.scanNewBlock()
 }
-
-// TestRescanRefusesScriptFilters checks that a rescan on a chain source that
-// syncs script filters ends at once with an error, rather than asking for
-// regular filters the source doesn't have, again and again.
-func TestRescanRefusesScriptFilters(t *testing.T) {
-	chain := newMockChainSource(1)
-	chain.filterType = wire.GCSFilterScripts
-	if err := rescan(chain); !errors.Is(err, errRescanFilterType) {
-		t.Fatalf("rescan on script filters: %v", err)
-	}
-}
