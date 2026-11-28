@@ -496,8 +496,19 @@ func rescan(chain ChainSource, options ...RescanOption) error {
 			return err
 		}
 
+		// A subscription from height 0 delivers no backlog, so a block
+		// notified between our reading the best block and subscribing
+		// might have been the rescan's own and passed us by. If the
+		// best block has reached it by now, we've caught up and don't
+		// wait for it.
+		bestBlock, err = chain.BestBlock()
+		if err != nil {
+			blockSubscription.Cancel()
+			return err
+		}
+
 	waitUntilSynced:
-		for {
+		for bestBlock.Height < curStamp.Height {
 			select {
 			// We'll make sure to process any updates while we're
 			// syncing to prevent blocking the client.

@@ -1909,3 +1909,41 @@ func TestRescanStartSubscribesOnceNotificationsReachBestBlock(t *testing.T) {
 	ctx.assertSubscribed(subscriptions, chainTip)
 	ctx.scanNewBlock()
 }
+
+// TestRescanStartsOnceBestBlockReachedItsBlock ensures that a rescan that
+// starts above the best block doesn't wait for its block's notification once
+// the best block has reached it, as when the block was notified after the
+// rescan read the best block but before it subscribed, from height 0, which
+// delivers no backlog.
+func TestRescanStartsOnceBestBlockReachedItsBlock(t *testing.T) {
+	t.Parallel()
+
+	ctx := newRescanTestContext(t, 2, []RescanOption{
+		StartBlock(&waddrmgr.BlockStamp{Height: 1}),
+		WatchInputs(InputWithScript{PkScript: testWatchScript}),
+	}...)
+
+	// The filter headers are at the genesis block, below the block the
+	// rescan starts from, and reach it as the rescan subscribes, so its
+	// notification has gone out before the subscription.
+	subscriptions := ctx.chain.watchSubscriptions()
+	ctx.chain.rollBackFilterHeaders(0, false)
+	ctx.chain.overrideSubscribe(func(uint32) (*blockntfns.Subscription,
+		error) {
+
+		// The mock chain's mutex is held while the override runs.
+		ctx.chain.filterHeadersTip = nil
+		return &blockntfns.Subscription{
+			Notifications: ctx.chain.ntfnChan,
+			Cancel:        func() {},
+		}, nil
+	})
+	ctx.start(false)
+	defer ctx.stop()
+
+	// It follows the chain from its block without waiting for another.
+	ctx.assertSubscribed(subscriptions, 0)
+	ctx.assertSubscribed(subscriptions, 1)
+	ctx.assertRunning()
+	ctx.scanNewBlock()
+}
