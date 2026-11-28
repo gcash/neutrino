@@ -491,6 +491,14 @@ func rescan(chain ChainSource, options ...RescanOption) error {
 
 			case <-time.After(subscribeRetryInterval):
 			}
+
+			// The filter headers might have been rolled back below
+			// the best block in the meantime, so we'll ask from the
+			// one we have now.
+			bestBlock, err = chain.BestBlock()
+			if err != nil {
+				return err
+			}
 		}
 		if err != nil {
 			return err
