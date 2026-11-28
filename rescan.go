@@ -73,6 +73,10 @@ type ChainSource interface {
 	// TODO(wilmer): extend with best hash as well.
 	Subscribe(bestHeight uint32) (*blockntfns.Subscription, error)
 
+	// FilterType returns the type of the filters the chain source syncs,
+	// which are the ones a rescan matches.
+	FilterType() wire.FilterType
+
 	// SubscribeFilterHeaderRollbacks returns a channel that receives the
 	// height the filter headers were rolled back to each time a repair
 	// finds that they were wrong above it, along with a function that
@@ -97,7 +101,24 @@ type rescanOptions struct {
 	watchAddrs  []bchutil.Address
 	watchInputs []InputWithScript
 	watchList   [][]byte
-	txIdx       uint32
+
+	// watchCategories are the token categories to watch, which only
+	// script filters hold.
+	watchCategories [][32]byte
+
+	// categorySet holds the first categoriesInSet categories of
+	// watchCategories, which outputs are looked up in, and categoryInputs
+	// the outputs watched for carrying one of them.
+	categorySet     map[[32]byte]struct{}
+	categoriesInSet int
+	categoryInputs  map[wire.OutPoint]struct{}
+
+	// filterType is the type of the filters the chain source syncs, which
+	// tells what the watch list holds: scripts and outpoints for regular
+	// filters, the keys of scripts and of token categories for script
+	// filters.
+	filterType wire.FilterType
+	txIdx      uint32
 
 	update <-chan *updateOptions
 	quit   <-chan struct{}
@@ -179,8 +200,102 @@ type InputWithScript struct {
 	// OutPoint identifies the previous output to watch.
 	OutPoint wire.OutPoint
 
-	// PkScript is the script of the previous output.
+	// PkScript is the script of the previous output.  On script filters
+	// it is the only thing a spend is matched by, and it must be the bare
+	// locking script, as wire.TxOut.PkScript holds it, without the token
+	// prefix of an output with tokens: the filter holds the key of the
+	// bare script, which a prefixed one doesn't match.  An empty one is
+	// refused with ErrInputNeedsScript.
 	PkScript []byte
+}
+
+// ErrInputNeedsScript is returned on a chain source that syncs script filters
+// for a watched input without the script of the output it spends: a script
+// filter holds the script of each output its block spends in place of the
+// outpoint, so the spend could never be found.
+var ErrInputNeedsScript = errors.New("an input watched on script filters " +
+	"needs the script of the output it spends")
+
+// checkInputScripts returns ErrInputNeedsScript for an input without a script
+// when filters of fType are matched.
+func checkInputScripts(fType wire.FilterType, inputs []InputWithScript) error {
+	if fType != wire.GCSFilterScripts {
+		return nil
+	}
+	for _, input := range inputs {
+		if len(input.PkScript) == 0 {
+			return fmt.Errorf("%w: outpoint %v", ErrInputNeedsScript,
+				input.OutPoint)
+		}
+	}
+	return nil
+}
+
+// WatchCategories specifies the token categories to watch: a transaction with
+// an output that carries tokens of one is reported, and so is one that spends
+// such an output it was reported for.  Only script filters hold token
+// categories, so a rescan on a chain source that syncs regular filters fails
+// with ErrCategoriesNeedScriptFilters.  Each call to this function adds to the
+// list of categories being watched rather than replacing the list.
+func WatchCategories(categories ...[32]byte) RescanOption {
+	return func(ro *rescanOptions) {
+		ro.watchCategories = append(ro.watchCategories, categories...)
+	}
+}
+
+// ErrCategoriesNeedScriptFilters is returned by a rescan that is given token
+// categories to watch on a chain source that syncs regular filters, which
+// don't hold them.
+var ErrCategoriesNeedScriptFilters = errors.New("token categories can only " +
+	"be watched on script filters")
+
+// watchScript adds a script to what block filters are matched with: the
+// script itself for regular filters, its key for script filters.
+func (ro *rescanOptions) watchScript(script []byte) {
+	if ro.filterType == wire.GCSFilterScripts {
+		key := builder.ScriptKey(script)
+		ro.watchList = append(ro.watchList, key[:])
+		return
+	}
+	ro.watchList = append(ro.watchList, script)
+}
+
+// watchOutPoint adds an outpoint to what block filters are matched with.  A
+// regular filter holds the outpoints its block spends.  A script filter holds
+// the script of each output its block spends instead, so the script of the
+// outpoint's output, which is watched with it, matches its spend.
+func (ro *rescanOptions) watchOutPoint(outPoint *wire.OutPoint) error {
+	if ro.filterType == wire.GCSFilterScripts {
+		return nil
+	}
+	var buf bytes.Buffer
+	if err := outPoint.Serialize(&buf); err != nil {
+		return err
+	}
+	ro.watchList = append(ro.watchList, buf.Bytes())
+	return nil
+}
+
+// watchCategory adds a token category to what script filters are matched
+// with.
+func (ro *rescanOptions) watchCategory(category [32]byte) {
+	key := builder.CategoryKey(category)
+	ro.watchList = append(ro.watchList, key[:])
+}
+
+// categoryWatched returns whether a token category is watched.  It looks it
+// up in a set, to which the categories appended to watchCategories since the
+// last call are added first.
+func (ro *rescanOptions) categoryWatched(category [32]byte) bool {
+	if ro.categorySet == nil {
+		ro.categorySet = make(map[[32]byte]struct{}, len(ro.watchCategories))
+	}
+	for _, watched := range ro.watchCategories[ro.categoriesInSet:] {
+		ro.categorySet[watched] = struct{}{}
+	}
+	ro.categoriesInSet = len(ro.watchCategories)
+	_, ok := ro.categorySet[category]
+	return ok
 }
 
 // WatchInputs specifies the outpoints to watch for on-chain spends. We also
@@ -343,23 +458,34 @@ func rescan(chain ChainSource, options ...RescanOption) error {
 		option(ro)
 	}
 
+	// What the watch list holds depends on the filters the chain syncs.
+	ro.filterType = chain.FilterType()
+	if len(ro.watchCategories) != 0 && ro.filterType != wire.GCSFilterScripts {
+		return ErrCategoriesNeedScriptFilters
+	}
+	if err := checkInputScripts(ro.filterType, ro.watchInputs); err != nil {
+		return err
+	}
+
 	// If we have something to watch, create a watch list. The watch list
-	// can be composed of a set of scripts, outpoints, and txids.
+	// can be composed of a set of scripts, outpoints, and txids, or for
+	// script filters, of the keys of scripts and token categories.
 	for _, addr := range ro.watchAddrs {
 		script, err := txscript.PayToAddrScript(addr)
 		if err != nil {
 			return err
 		}
 
-		ro.watchList = append(ro.watchList, script)
+		ro.watchScript(script)
 	}
 	for _, input := range ro.watchInputs {
-		var buf bytes.Buffer
-		if err := input.OutPoint.Serialize(&buf); err != nil {
+		ro.watchScript(input.PkScript)
+		if err := ro.watchOutPoint(&input.OutPoint); err != nil {
 			return err
 		}
-		ro.watchList = append(ro.watchList, input.PkScript)
-		ro.watchList = append(ro.watchList, buf.Bytes())
+	}
+	for _, category := range ro.watchCategories {
+		ro.watchCategory(category)
 	}
 
 	// Check that we have either an end block or a quit channel.
@@ -641,7 +767,7 @@ func rescan(chain ChainSource, options ...RescanOption) error {
 		// Otherwise, we'll attempt to fetch the filter to retrieve the
 		// relevant transactions and notify them.
 		blockFilter, err := chain.GetCFilter(
-			newStamp.Hash, wire.GCSFilterRegular,
+			newStamp.Hash, ro.filterType,
 			ro.withQuit(NumRetries(0))...,
 		)
 		if errors.Is(err, ErrShuttingDown) {
@@ -1252,6 +1378,12 @@ func extractBlockMatches(chain ChainSource, ro *rescanOptions,
 		if err != nil {
 			return nil, err
 		}
+
+		// An output with tokens of a watched category is watched for
+		// its spend the same way.
+		if ro.carriesWatchedCategory(tx) {
+			pays[i] = true
+		}
 	}
 
 	relevantTxs := make([]*bchutil.Tx, 0, len(txs))
@@ -1344,7 +1476,7 @@ func blockFilterMatches(chain ChainSource, ro *rescanOptions,
 	// filters. To speed up the fetching, we make an optimistic batch
 	// query.
 	filter, err := chain.GetCFilter(
-		*blockHash, wire.GCSFilterRegular,
+		*blockHash, ro.filterType,
 		ro.withQuit(OptimisticBatch())...,
 	)
 	if err != nil {
@@ -1374,8 +1506,13 @@ func blockFilterMatches(chain ChainSource, ro *rescanOptions,
 func (ro *rescanOptions) updateFilter(chain ChainSource, update *updateOptions,
 	curStamp *waddrmgr.BlockStamp, curHeader *wire.BlockHeader) (bool, error) {
 
+	if len(update.categories) != 0 && ro.filterType != wire.GCSFilterScripts {
+		return false, ErrCategoriesNeedScriptFilters
+	}
+
 	ro.watchAddrs = append(ro.watchAddrs, update.addrs...)
 	ro.watchInputs = append(ro.watchInputs, update.inputs...)
+	ro.watchCategories = append(ro.watchCategories, update.categories...)
 
 	for _, addr := range update.addrs {
 		script, err := txscript.PayToAddrScript(addr)
@@ -1383,18 +1520,16 @@ func (ro *rescanOptions) updateFilter(chain ChainSource, update *updateOptions,
 			return false, err
 		}
 
-		ro.watchList = append(ro.watchList, script)
+		ro.watchScript(script)
 	}
 	for _, input := range update.inputs {
-		var buf bytes.Buffer
-		if err := input.OutPoint.Serialize(&buf); err != nil {
+		ro.watchScript(input.PkScript)
+		if err := ro.watchOutPoint(&input.OutPoint); err != nil {
 			return false, err
 		}
-		ro.watchList = append(ro.watchList, input.PkScript)
-		ro.watchList = append(ro.watchList, buf.Bytes())
 	}
-	for _, txid := range update.txIDs {
-		ro.watchList = append(ro.watchList, txid[:])
+	for _, category := range update.categories {
+		ro.watchCategory(category)
 	}
 
 	// If we don't need to rewind, then we can exit early.
@@ -1490,18 +1625,49 @@ txOutLoop:
 				PkScript: pkScript,
 				OutPoint: outPoint,
 			})
-			var buf bytes.Buffer
-			if err := outPoint.Serialize(&buf); err != nil {
+			ro.watchScript(pkScript)
+			if err := ro.watchOutPoint(&outPoint); err != nil {
 				return false, err
 			}
-			ro.watchList = append(ro.watchList, pkScript)
-			ro.watchList = append(ro.watchList, buf.Bytes())
 
 			continue txOutLoop
 		}
 	}
 
 	return anyMatchingOutputs, nil
+}
+
+// carriesWatchedCategory returns whether the transaction has an output that
+// carries tokens of a watched category.  If that is the case, this also
+// watches the output for its spend, once.  The script filter of the block
+// that spends it holds the category again, so only the outpoint is watched,
+// not the script that holds the tokens.  The categories and the outputs
+// watched for them are looked up in sets.
+func (ro *rescanOptions) carriesWatchedCategory(tx *bchutil.Tx) bool {
+	if len(ro.watchCategories) == 0 {
+		return false
+	}
+	anyMatchingOutputs := false
+	for outIdx, out := range tx.MsgTx().TxOut {
+		if out.TokenData.IsEmpty() || !ro.categoryWatched(out.TokenData.CategoryID) {
+			continue
+		}
+		anyMatchingOutputs = true
+
+		outPoint := wire.OutPoint{Hash: *tx.Hash(), Index: uint32(outIdx)}
+		if _, ok := ro.categoryInputs[outPoint]; ok {
+			continue
+		}
+		if ro.categoryInputs == nil {
+			ro.categoryInputs = make(map[wire.OutPoint]struct{})
+		}
+		ro.categoryInputs[outPoint] = struct{}{}
+		ro.watchInputs = append(ro.watchInputs, InputWithScript{
+			PkScript: out.PkScript,
+			OutPoint: outPoint,
+		})
+	}
+	return anyMatchingOutputs
 }
 
 // Rescan is an object that represents a long-running rescan/notification
@@ -1576,7 +1742,7 @@ func (r *Rescan) Start() <-chan error {
 type updateOptions struct {
 	addrs                    []bchutil.Address
 	inputs                   []InputWithScript
-	txIDs                    []chainhash.Hash
+	categories               [][32]byte
 	rewind                   uint32
 	disableDisconnectedNtfns bool
 }
@@ -1599,6 +1765,14 @@ func AddAddrs(addrs ...bchutil.Address) UpdateOption {
 func AddInputs(inputs ...InputWithScript) UpdateOption {
 	return func(uo *updateOptions) {
 		uo.inputs = append(uo.inputs, inputs...)
+	}
+}
+
+// AddCategories adds token categories to watch to the filter, as
+// WatchCategories does for a new rescan.
+func AddCategories(categories ...[32]byte) UpdateOption {
+	return func(uo *updateOptions) {
+		uo.categories = append(uo.categories, categories...)
 	}
 }
 
@@ -1631,6 +1805,16 @@ func (r *Rescan) Update(options ...UpdateOption) error {
 	uo := defaultUpdateOptions()
 	for _, option := range options {
 		option(uo)
+	}
+
+	// An update the rescan can't take would end it, so it is refused
+	// here, before it is sent.
+	fType := r.chain.FilterType()
+	if len(uo.categories) != 0 && fType != wire.GCSFilterScripts {
+		return ErrCategoriesNeedScriptFilters
+	}
+	if err := checkInputScripts(fType, uo.inputs); err != nil {
+		return err
 	}
 
 	select {
@@ -1707,6 +1891,9 @@ func (s *ChainService) GetUtxo(options ...RescanOption) (*SpendReport, error) {
 	// one outpoint.
 	if len(ro.watchInputs) != 1 {
 		return nil, fmt.Errorf("must pass exactly one OutPoint")
+	}
+	if err := checkInputScripts(s.filterType, ro.watchInputs); err != nil {
+		return nil, err
 	}
 
 	req, err := s.utxoScanner.Enqueue(
