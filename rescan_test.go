@@ -1831,3 +1831,182 @@ func TestRescanConnectedBlockFilterEnds(t *testing.T) {
 		t.Fatalf("quit %v, retries %d", qo.quit, qo.numRetries)
 	}
 }
+
+// notReachedThenSubscribed returns a Subscribe override for the mock chain that
+// fails the given number of times as the block notifications haven't reached
+// the height asked for, and subscribes after that.
+func notReachedThenSubscribed(chain *mockChainSource,
+	failures int) func(uint32) (*blockntfns.Subscription, error) {
+
+	// The mock chain's mutex is held while the override runs.
+	return func(height uint32) (*blockntfns.Subscription, error) {
+		if failures > 0 {
+			failures--
+			return nil, fmt.Errorf("request with height %d: %w",
+				height, blockntfns.ErrHeightNotReached)
+		}
+
+		return &blockntfns.Subscription{
+			Notifications: chain.ntfnChan,
+			Cancel:        func() {},
+		}, nil
+	}
+}
+
+// TestRescanSubscribesOnceNotificationsReachItsBlock ensures that a rescan
+// that has caught up with a block the block notifications haven't reached yet,
+// as the filter headers are stored a moment before they do, asks to follow the
+// chain from it again rather than ending.
+func TestRescanSubscribesOnceNotificationsReachItsBlock(t *testing.T) {
+	t.Parallel()
+
+	ctx := newRollbackTestContext(t, time.Time{})
+	defer ctx.stop()
+
+	block := ctx.scanNewBlock()
+
+	// An invalid block prompts the rescan to catch up with the chain
+	// manually, and the notifications haven't reached its block the first
+	// three times it asks to follow them.
+	subscriptions := ctx.chain.watchSubscriptions()
+	ctx.chain.overrideSubscribe(notReachedThenSubscribed(ctx.chain, 3))
+	ctx.chain.ntfnChan <- blockntfns.NewBlockConnected(
+		wire.BlockHeader{}, 0,
+	)
+	for i := 0; i < 4; i++ {
+		ctx.assertSubscribed(subscriptions, block.Height)
+	}
+	ctx.assertNotSubscribed(subscriptions)
+	ctx.assertRunning()
+
+	// It follows the chain from there.
+	ctx.scanNewBlock()
+}
+
+// TestRescanStartSubscribesOnceNotificationsReachBestBlock ensures that a
+// rescan that starts above the best block, and so follows the chain from the
+// best block until it has reached its own, asks again when the block
+// notifications haven't reached the best block yet rather than ending.
+func TestRescanStartSubscribesOnceNotificationsReachBestBlock(t *testing.T) {
+	t.Parallel()
+
+	const chainTip = 9
+	ctx := newRescanTestContext(t, 10, []RescanOption{
+		StartBlock(&waddrmgr.BlockStamp{Height: chainTip}),
+		WatchInputs(InputWithScript{PkScript: testWatchScript}),
+	}...)
+
+	// The filter headers are at height 5, below the block the rescan starts
+	// from, so it follows the chain from there first.
+	subscriptions := ctx.chain.watchSubscriptions()
+	ctx.chain.rollBackFilterHeaders(5, false)
+	ctx.chain.overrideSubscribe(notReachedThenSubscribed(ctx.chain, 2))
+	ctx.start(false)
+	defer ctx.stop()
+
+	for i := 0; i < 3; i++ {
+		ctx.assertSubscribed(subscriptions, 5)
+	}
+	ctx.assertNotSubscribed(subscriptions)
+	ctx.assertRunning()
+
+	// Once the filter headers have reached its block, it follows the chain
+	// from that one.
+	for height := int32(6); height <= chainTip; height++ {
+		ctx.chain.syncFilterHeader(true)
+	}
+	ctx.assertSubscribed(subscriptions, chainTip)
+	ctx.scanNewBlock()
+}
+
+// TestRescanStartsOnceBestBlockReachedItsBlock ensures that a rescan that
+// starts above the best block doesn't wait for its block's notification once
+// the best block has reached it, as when the block was notified after the
+// rescan read the best block but before it subscribed, from height 0, which
+// delivers no backlog.
+func TestRescanStartsOnceBestBlockReachedItsBlock(t *testing.T) {
+	t.Parallel()
+
+	ctx := newRescanTestContext(t, 2, []RescanOption{
+		StartBlock(&waddrmgr.BlockStamp{Height: 1}),
+		WatchInputs(InputWithScript{PkScript: testWatchScript}),
+	}...)
+
+	// The filter headers are at the genesis block, below the block the
+	// rescan starts from, and reach it as the rescan subscribes, so its
+	// notification has gone out before the subscription.
+	subscriptions := ctx.chain.watchSubscriptions()
+	ctx.chain.rollBackFilterHeaders(0, false)
+	ctx.chain.overrideSubscribe(func(uint32) (*blockntfns.Subscription,
+		error) {
+
+		// The mock chain's mutex is held while the override runs.
+		ctx.chain.filterHeadersTip = nil
+		return &blockntfns.Subscription{
+			Notifications: ctx.chain.ntfnChan,
+			Cancel:        func() {},
+		}, nil
+	})
+	ctx.start(false)
+	defer ctx.stop()
+
+	// It follows the chain from its block without waiting for another.
+	ctx.assertSubscribed(subscriptions, 0)
+	ctx.assertSubscribed(subscriptions, 1)
+	ctx.assertRunning()
+	ctx.scanNewBlock()
+}
+
+// TestRescanStartAsksFromBestBlockAfterRollback ensures that a rescan that
+// starts above the best block, and asks again to follow the chain from it as
+// the block notifications haven't reached it yet, asks from the best block it
+// has then, as the filter headers might have been rolled back below the one it
+// asked from.
+func TestRescanStartAsksFromBestBlockAfterRollback(t *testing.T) {
+	t.Parallel()
+
+	const chainTip = 9
+	ctx := newRescanTestContext(t, 10, []RescanOption{
+		StartBlock(&waddrmgr.BlockStamp{Height: chainTip}),
+		WatchInputs(InputWithScript{PkScript: testWatchScript}),
+	}...)
+
+	// The filter headers are at height 5, below the block the rescan starts
+	// from, and are rolled back to height 3 before the notifications reach
+	// height 5.
+	subscriptions := ctx.chain.watchSubscriptions()
+	ctx.chain.rollBackFilterHeaders(5, false)
+	rolledBack := false
+	ctx.chain.overrideSubscribe(func(height uint32) (
+		*blockntfns.Subscription, error) {
+
+		// The mock chain's mutex is held while the override runs.
+		if !rolledBack {
+			rolledBack = true
+			tip := int32(3)
+			ctx.chain.filterHeadersTip = &tip
+			return nil, fmt.Errorf("request with height %d: %w",
+				height, blockntfns.ErrHeightNotReached)
+		}
+
+		return &blockntfns.Subscription{
+			Notifications: ctx.chain.ntfnChan,
+			Cancel:        func() {},
+		}, nil
+	})
+	ctx.start(false)
+	defer ctx.stop()
+
+	ctx.assertSubscribed(subscriptions, 5)
+	ctx.assertSubscribed(subscriptions, 3)
+	ctx.assertNotSubscribed(subscriptions)
+	ctx.assertRunning()
+
+	// Once the filter headers have reached its block, it follows the chain
+	// from that one.
+	for height := int32(4); height <= chainTip; height++ {
+		ctx.chain.syncFilterHeader(true)
+	}
+	ctx.assertSubscribed(subscriptions, chainTip)
+	ctx.scanNewBlock()
+}
