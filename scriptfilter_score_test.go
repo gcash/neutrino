@@ -3,11 +3,14 @@ package neutrino
 import (
 	"errors"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/gcash/bchd/chaincfg"
+	"github.com/gcash/bchd/chaincfg/chainhash"
 	"github.com/gcash/bchd/integration/rpctest"
+	"github.com/gcash/bchd/txscript"
 	"github.com/gcash/bchd/wire"
 	"github.com/gcash/bchwallet/walletdb"
 )
@@ -33,7 +36,7 @@ func TestTakeBanScore(t *testing.T) {
 	// counted decays, a little within a second, so one may be gone again.
 	var fresh banScoreMirror
 	for i := 0; i < 5; i++ {
-		if takeBanScore(&fresh, 1, tick, here, never) != nil {
+		if takeBanScore(&fresh, 1, 0, tick, here, never) != nil {
 			t.Fatalf("a fresh score did not take request %d", i+1)
 		}
 	}
@@ -45,8 +48,27 @@ func TestTakeBanScore(t *testing.T) {
 	// part of a score doesn't decay, so the scores below stay as they are.
 	var last banScoreMirror
 	setMirrorScore(&last, maxMempoolBanScore-1, 0)
-	if takeBanScore(&last, 1, tick, here, never) != nil {
+	if takeBanScore(&last, 1, 0, tick, here, never) != nil {
 		t.Fatal("the last request the score has room for was not taken")
+	}
+
+	// Room held for later counts too, whether the request waits for it or
+	// another one would use it, until it is released.
+	var holds banScoreMirror
+	setMirrorScore(&holds, maxMempoolBanScore-6, 0)
+	if takeBanScore(&holds, 1, 5, tick, here, never) != nil {
+		t.Fatal("a request and the room it holds were not taken")
+	}
+	stopped := make(chan struct{})
+	close(stopped)
+	for _, hold := range []uint32{0, 1} {
+		if takeBanScore(&holds, 1, hold, tick, here, stopped) == nil {
+			t.Fatal("a request used the room another holds")
+		}
+	}
+	holds.release(5)
+	if takeBanScore(&holds, 1, 4, tick, here, stopped) != nil {
+		t.Fatal("room released was not free")
 	}
 
 	// A request the score has no room for waits, and gives up when we
@@ -55,7 +77,7 @@ func TestTakeBanScore(t *testing.T) {
 	setMirrorScore(&full, maxMempoolBanScore, 0)
 	quit := make(chan struct{})
 	result := make(chan error, 1)
-	go func() { result <- takeBanScore(&full, 1, tick, here, quit) }()
+	go func() { result <- takeBanScore(&full, 1, 0, tick, here, quit) }()
 	select {
 	case <-result:
 		t.Fatal("a request the score has no room for did not wait")
@@ -78,7 +100,7 @@ func TestTakeBanScore(t *testing.T) {
 	// It gives up when the peer has left, even with room in the score.
 	var left banScoreMirror
 	gone := func() bool { return true }
-	if err := takeBanScore(&left, 1, tick, gone, never); !errors.Is(err, errNoAnswer) {
+	if err := takeBanScore(&left, 1, 0, tick, gone, never); !errors.Is(err, errNoAnswer) {
 		t.Fatalf("a request to a peer that left ended with %v", err)
 	}
 	if got := left.Int(); got != 0 {
@@ -89,7 +111,7 @@ func TestTakeBanScore(t *testing.T) {
 	// minute, counted in whole seconds, so the next second is enough here.
 	var decaying banScoreMirror
 	setMirrorScore(&decaying, 0, maxMempoolBanScore)
-	go func() { result <- takeBanScore(&decaying, 1, tick, here, never) }()
+	go func() { result <- takeBanScore(&decaying, 1, 0, tick, here, never) }()
 	select {
 	case err := <-result:
 		if err != nil {
@@ -103,9 +125,10 @@ func TestTakeBanScore(t *testing.T) {
 	}
 }
 
-// TestScriptTreeRequestsCount checks, against a node, that each proof and each
-// range of leaves we ask a peer for is counted toward the ban score we mirror
-// for it.
+// TestScriptTreeRequestsCount checks, against a node, that the ban score we
+// mirror for it counts what it adds for each proof and each range of leaves we
+// ask it for: when it rebuilds the leaves of the block each time, and when the
+// proof is of an output spent from another block.
 func TestScriptTreeRequestsCount(t *testing.T) {
 	node, err := rpctest.New(&chaincfg.SimNetParams, nil, nil)
 	if err != nil {
@@ -115,9 +138,27 @@ func TestScriptTreeRequestsCount(t *testing.T) {
 	if err := node.SetUp(true, 1); err != nil {
 		t.Fatalf("unable to set up harness: %v", err)
 	}
+
+	// A payment, so that the best block spends an output of another one.
+	payTo, err := txscript.NewScriptBuilder().AddOp(txscript.OP_HASH160).
+		AddData(make([]byte, 20)).AddOp(txscript.OP_EQUAL).Script()
+	if err != nil {
+		t.Fatalf("unable to build script: %v", err)
+	}
+	payment := wire.NewTxOut(100000, payTo, wire.TokenData{})
+	if _, err := node.SendOutputs([]*wire.TxOut{payment}, 10); err != nil {
+		t.Fatalf("unable to send payment: %v", err)
+	}
+	if _, err := node.Node.Generate(1); err != nil {
+		t.Fatalf("unable to mine payment: %v", err)
+	}
 	bestHash, _, err := node.Node.GetBestBlock()
 	if err != nil {
 		t.Fatalf("unable to get best block: %v", err)
+	}
+	best, err := node.Node.GetBlockHeader(bestHash)
+	if err != nil {
+		t.Fatalf("unable to get best block header: %v", err)
 	}
 
 	dataDir := t.TempDir()
@@ -157,20 +198,72 @@ func TestScriptTreeRequestsCount(t *testing.T) {
 		}
 	}
 
-	// The block only has its coinbase, whose output is the one leaf.
-	const each = 3
-	for i := 0; i < each; i++ {
-		if _, err := svc.fetchScriptProof(sp.Addr(), *bestHash, 0, svc.quit); err != nil {
-			t.Fatalf("no cfproof for request %d: %v", i+1, err)
+	askRange := func(blockHash chainhash.Hash) *wire.MsgCFRange {
+		t.Helper()
+		leaves, err := svc.fetchScriptRange(
+			sp.Addr(), blockHash, 0, [32]byte{}, svc.quit,
+		)
+		if err != nil {
+			t.Fatalf("no cfrange of %v: %v", blockHash, err)
 		}
-		if _, err := svc.fetchScriptRange(sp.Addr(), *bestHash, 0, [32]byte{}, svc.quit); err != nil {
-			t.Fatalf("no cfrange for request %d: %v", i+1, err)
-		}
+		return leaves
 	}
-	// What is counted decays, by less than one in the seconds this takes.
-	want := uint32(2 * each * scriptTreeBanScore)
-	if got := sp.mempoolScore.Int(); got != want && got != want-1 {
-		t.Fatalf("score %d after %d proofs and %d ranges, want %d", got, each,
-			each, want)
+	askProof := func(index int) *wire.MsgCFProof {
+		t.Helper()
+		proof, err := svc.fetchScriptProof(
+			sp.Addr(), *bestHash, uint32(index), svc.quit,
+		)
+		if err != nil {
+			t.Fatalf("no cfproof of leaf %d: %v", index, err)
+		}
+		return proof
+	}
+
+	// The node keeps the leaves of one block, so asking about two in turn
+	// has it rebuild them for each request.
+	leaves := askRange(*bestHash).Leaves
+	created := slices.IndexFunc(leaves, func(l wire.CFLeaf) bool { return !l.Spent() })
+	spent := slices.IndexFunc(leaves, func(l wire.CFLeaf) bool { return l.Spent() })
+	if created < 0 || spent < 0 {
+		t.Fatalf("%d leaves without one created and one spent", len(leaves))
+	}
+	askRange(best.PrevBlock)
+	askProof(created)
+	askRange(best.PrevBlock)
+	if proof := askProof(spent); proof.PrevBlockHash == *bestHash {
+		t.Fatal("the output spent is of the same block")
+	}
+
+	// What is counted decays, by about one a second at this score.  The
+	// node counts a request just after we do, so its score may be one more.
+	const want = 5*scriptTreeBanScore + scriptTreePrevBlockBanScore
+	counted := sp.mempoolScore.Int()
+	if counted > want || counted <= want-scriptTreePrevBlockBanScore {
+		t.Fatalf("score %d after 5 requests, want %d", counted, want)
+	}
+	peers, err := node.Node.GetPeerInfo()
+	if err != nil || len(peers) != 1 {
+		t.Fatalf("peers of the node: %v, %v", peers, err)
+	}
+	if kept := peers[0].BanScore; kept > int32(counted)+1 ||
+		kept <= int32(want-2*scriptTreePrevBlockBanScore) {
+		t.Fatalf("the node's score for us is %d, and we counted %d of %d",
+			kept, counted, want)
+	}
+
+	// The room held for a proof that isn't answered is counted, as the
+	// node may have read the other block.
+	quit := make(chan struct{})
+	time.AfterFunc(200*time.Millisecond, func() { close(quit) })
+	before := sp.mempoolScore.Int()
+	_, err = svc.fetchScriptProof(sp.Addr(), *bestHash, uint32(len(leaves)), quit)
+	if !errors.Is(err, ErrShuttingDown) {
+		t.Fatalf("a proof of a leaf past the tree ended with %v", err)
+	}
+	if got := sp.mempoolScore.Int() - before; got <= scriptTreeBanScore {
+		t.Fatalf("%d counted for a proof that wasn't answered", got)
+	}
+	if held := sp.mempoolScore.reserved; held != 0 {
+		t.Fatalf("%d of the score still held", held)
 	}
 }
