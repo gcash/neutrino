@@ -25,14 +25,6 @@ func (m *banScoreMirror) Int() uint32 {
 	return m.score.Int()
 }
 
-// tryTake adds add to the score when the score plus room is at max or below,
-// and reports whether it did.  room is at least add: a sender that will send
-// a second request after this one passes the scores of both as room, so that
-// it only starts what it can finish.
-func (m *banScoreMirror) tryTake(add, room, max uint32) bool {
-	return m.tryReserve(add, room-add, max)
-}
-
 // tryReserve adds add to the score and holds reserve more for a request sent
 // later, when the score, what is held already, add and reserve are at max or
 // below, and reports whether it did.  The sender then claims what it held,

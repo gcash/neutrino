@@ -129,9 +129,18 @@ func askAgain[T any](tries int, pause time.Duration, quit <-chan struct{},
 }
 
 const (
-	// scriptTreeBanScore is what bchd adds to the ban score it keeps for
-	// a peer for each getcfrange and each getcfproof.
-	scriptTreeBanScore = 1
+	// scriptTreeBanScore is the most bchd adds to the ban score it keeps
+	// for a peer for a getcfrange, or for a getcfproof that reads no other
+	// block: 1 for the request, and 10 when it rebuilds the leaves of the
+	// block.  It keeps the leaves of one block for everyone who asks, so
+	// a request of someone else for another block makes our next one
+	// rebuild them, which the reply doesn't show.  Every request is
+	// counted as if it did.
+	scriptTreeBanScore = 1 + 10
+
+	// scriptTreePrevBlockBanScore is what bchd adds on top for a
+	// getcfproof of an output spent from another block, which it reads.
+	scriptTreePrevBlockBanScore = 5
 
 	// scriptTreeScoreTick is how often a request that waits for the ban
 	// score a peer keeps for us to decay looks at it again.
@@ -152,17 +161,18 @@ const (
 var scriptTreeWait = replyWait{quiet: 30 * time.Second, most: 10 * time.Minute}
 
 // takeBanScore counts add toward score, which mirrors the ban score a peer
-// keeps for us, once that leaves it at maxMempoolBanScore or below, and until
-// then waits for the score to decay.  It returns errNoAnswer when gone reports
-// that the peer left, and ErrShuttingDown when quit closes, before it could.
-func takeBanScore(score *banScoreMirror, add uint32, tick time.Duration,
+// keeps for us, and holds hold more for the caller to claim or release, once
+// both leave it at maxMempoolBanScore or below, and until then waits for the
+// score to decay.  It returns errNoAnswer when gone reports that the peer left,
+// and ErrShuttingDown when quit closes, before it could.
+func takeBanScore(score *banScoreMirror, add, hold uint32, tick time.Duration,
 	gone func() bool, quit <-chan struct{}) error {
 
 	for {
 		if gone() {
 			return errNoAnswer
 		}
-		if score.tryTake(add, add, maxMempoolBanScore) {
+		if score.tryReserve(add, hold, maxMempoolBanScore) {
 			return nil
 		}
 		select {
@@ -177,17 +187,22 @@ func takeBanScore(score *banScoreMirror, add uint32, tick time.Duration,
 // score a peer keeps for us, and waits while one more would get us banned.
 // Peers that disagree are each asked for a proof at every level of a block's
 // entry tree, and one that makes up disagreements could otherwise have an
-// honest peer ban us for the proofs we then ask it for.  It returns
-// errNoAnswer when the peer is gone and ErrShuttingDown when quit closes.
-func (s *ChainService) takeScriptTreeScore(peer string, quit <-chan struct{}) error {
+// honest peer ban us for the proofs we then ask it for.  It holds hold more of
+// the score, for the caller to claim or release on the score it returns.  It
+// returns errNoAnswer when the peer is gone and ErrShuttingDown when quit
+// closes.
+func (s *ChainService) takeScriptTreeScore(peer string, hold uint32,
+	quit <-chan struct{}) (*banScoreMirror, error) {
+
 	sp := s.PeerByAddr(peer)
 	if sp == nil {
-		return errNoAnswer
+		return nil, errNoAnswer
 	}
-	return takeBanScore(
-		&sp.mempoolScore, scriptTreeBanScore, scriptTreeScoreTick,
+	err := takeBanScore(
+		&sp.mempoolScore, scriptTreeBanScore, hold, scriptTreeScoreTick,
 		func() bool { return !sp.Connected() }, quit,
 	)
+	return &sp.mempoolScore, err
 }
 
 // scriptTreeSource fetches the proofs and leaves of a block's entry tree from
@@ -212,7 +227,10 @@ func (s *ChainService) fetchScriptProof(peer string, blockHash chainhash.Hash,
 
 	return askAgain(scriptTreeTries, scriptTreeRetryPause, quit,
 		func() (*wire.MsgCFProof, error) {
-			if err := s.takeScriptTreeScore(peer, quit); err != nil {
+			score, err := s.takeScriptTreeScore(
+				peer, scriptTreePrevBlockBanScore, quit,
+			)
+			if err != nil {
 				return nil, err
 			}
 			msg, err := s.askPeer(
@@ -224,9 +242,18 @@ func (s *ChainService) fetchScriptProof(peer string, blockHash chainhash.Hash,
 				}, scriptTreeWait, quit,
 			)
 			if err != nil {
+				// The peer may have read the other block and not
+				// got its answer through.
+				score.claim(scriptTreePrevBlockBanScore)
 				return nil, err
 			}
-			return msg.(*wire.MsgCFProof), nil
+			proof := msg.(*wire.MsgCFProof)
+			if proof.Leaf.Spent() && proof.PrevBlockHash != blockHash {
+				score.claim(scriptTreePrevBlockBanScore)
+			} else {
+				score.release(scriptTreePrevBlockBanScore)
+			}
+			return proof, nil
 		},
 	)
 }
@@ -237,7 +264,7 @@ func (s *ChainService) fetchScriptProof(peer string, blockHash chainhash.Hash,
 func (s *ChainService) fetchScriptRange(peer string, blockHash chainhash.Hash,
 	bits uint16, prefix [32]byte, quit <-chan struct{}) (*wire.MsgCFRange, error) {
 
-	if err := s.takeScriptTreeScore(peer, quit); err != nil {
+	if _, err := s.takeScriptTreeScore(peer, 0, quit); err != nil {
 		return nil, err
 	}
 
