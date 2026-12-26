@@ -16,8 +16,9 @@ import (
 
 const (
 	// mempoolFilterBanScore and mempoolBanScore are what bchd adds to a
-	// peer's ban score for a getcfmempool and a mempool message from 0.22.5
-	// on, and oldMempoolBanScore what it added for each before.  bchd keeps
+	// peer's ban score for a getcfmempool and a mempool message from 0.23.0
+	// on, and from the 0.22.5 development builds before it, and
+	// oldMempoolBanScore what it added for each before.  bchd keeps
 	// the score for each connection, halves it every minute, and bans a
 	// peer whose score passes 100.
 	mempoolFilterBanScore = 10
@@ -363,8 +364,8 @@ func peerHost(sp *ServerPeer) string {
 
 // mempoolBanScores returns what a peer with the user agent adds to its ban
 // score for a getcfmempool and a mempool message: bchd's scores from 0.22.5
-// on, or the old ones for an earlier version, a pre-release, or a peer whose
-// version we can't tell.
+// on, the version of the development builds before 0.23.0, or the old ones for
+// an earlier version, a pre-release, or a peer whose version we can't tell.
 func mempoolBanScores(userAgent string) (filter, mempool uint32) {
 	const name = "/bchd:"
 	i := strings.Index(userAgent, name)

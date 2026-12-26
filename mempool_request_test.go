@@ -135,8 +135,8 @@ func testMempoolEntries(t *testing.T) (script, outPoint []byte) {
 
 // TestMempoolBanScores checks that the ban scores counted for a request for
 // the filter of the mempool and for the mempool are bchd's from 0.22.5 on,
-// and the old ones for an older version, a pre-release, or a peer whose
-// version can't be told.
+// the version of the development builds before 0.23.0, and the old ones for an
+// older version, a pre-release, or a peer whose version can't be told.
 func TestMempoolBanScores(t *testing.T) {
 	tests := []struct {
 		userAgent       string
@@ -273,7 +273,7 @@ func TestMempoolRequestBanScore(t *testing.T) {
 		t.Fatal("dropped the request that no peer had room for")
 	}
 
-	// bchd 0.22.5 adds 10 and 20, so a peer has room for three.
+	// bchd from 0.22.5 on adds 10 and 20, so a peer has room for three.
 	current := connectMempoolPeer(t, s, services, "0.22.5", holds, false)
 	r = newTestMempoolRequester(t, &synced, current)
 	for i := 0; i < 4; i++ {
