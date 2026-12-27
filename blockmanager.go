@@ -32,10 +32,6 @@ import (
 )
 
 const (
-	// maxTimeOffset is the maximum duration a block time is allowed to be
-	// ahead of the curent time. This is currently 2 hours.
-	maxTimeOffset = 2 * time.Hour
-
 	// numMaxMemHeaders is the max number of headers to store in memory for
 	// a particular peer. By bounding this value, we're able to closely
 	// control our effective memory usage during initial sync and re-org
@@ -2782,8 +2778,7 @@ func (b *blockManager) handleHeadersMsg(hmsg *headersMsg) {
 
 	// For checking to make sure blocks aren't too far in the future as of
 	// the time we receive the headers message.
-	maxTimestamp := b.server.timeSource.AdjustedTime().
-		Add(maxTimeOffset)
+	now := b.server.timeSource.AdjustedTime()
 
 	// We'll attempt to write the entire batch of validated headers
 	// atomically in order to improve performance.
@@ -2830,8 +2825,7 @@ headerLoop:
 		prevNode := prevNodeEl
 		prevHash := prevNode.Header.BlockHash()
 		if prevHash.IsEqual(&blockHeader.PrevBlock) {
-			err := b.checkHeaderSanity(blockHeader, maxTimestamp,
-				false)
+			err := b.checkHeaderSanity(blockHeader, now, false)
 			if errors.Is(err, errHeaderTooNew) {
 				// Keep the headers before this one, and leave
 				// it and those after it for later.
@@ -2949,8 +2943,7 @@ headerLoop:
 			}, b.server.BlockHeaders)
 			totalWork := big.NewInt(0)
 			for j, reorgHeader := range msg.Headers[i:] {
-				err = b.checkHeaderSanity(reorgHeader,
-					maxTimestamp, true)
+				err = b.checkHeaderSanity(reorgHeader, now, true)
 				if errors.Is(err, errHeaderTooNew) {
 					// The branch counts up to here for now.
 					b.skipTooNewHeader(hmsg.peer,
@@ -3181,9 +3174,10 @@ func areHeadersConnected(headers []*wire.BlockHeader) bool {
 	return true
 }
 
-// checkHeaderSanity checks the PoW, and timestamp of a block header.
+// checkHeaderSanity checks the PoW, and timestamp of a block header, when our clock
+// reads now.
 func (b *blockManager) checkHeaderSanity(blockHeader *wire.BlockHeader,
-	maxTimestamp time.Time, reorgAttempt bool) error {
+	now time.Time, reorgAttempt bool) error {
 
 	diff, err := b.calcNextRequiredDifficulty(
 		blockHeader.Timestamp, reorgAttempt)
@@ -3204,6 +3198,7 @@ func (b *blockManager) checkHeaderSanity(blockHeader *wire.BlockHeader,
 	if reorgAttempt {
 		hList = b.reorgList
 	}
+	maxTimestamp := blockchain.CalcMaxBlockTime(now, time.Time{}, false)
 	if lastNode := hList.Back(); lastNode != nil {
 		medianTime := pastMedianTime(lastNode)
 		if !blockHeader.Timestamp.After(medianTime) {
@@ -3211,9 +3206,12 @@ func (b *blockManager) checkHeaderSanity(blockHeader *wire.BlockHeader,
 				"the median time %v of the blocks before it",
 				blockHeader.Timestamp, medianTime)
 		}
+		maxTimestamp = blockchain.CalcMaxBlockTime(
+			now, medianTime, b.upgrade2027Active(medianTime))
 	}
-	// Ensure the block time is not too far in the future.  This comes last, as
-	// a header with this error alone may be valid later.
+	// Ensure the block time is not too far in the future: 2 hours ahead of our
+	// clock, or 12 minutes for the 1-minute blocks of the 2027 upgrade.  This
+	// comes last, as a header with this error alone may be valid later.
 	if blockHeader.Timestamp.After(maxTimestamp) {
 		return fmt.Errorf("%w: %v", errHeaderTooNew, blockHeader.Timestamp)
 	}

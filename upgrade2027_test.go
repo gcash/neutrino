@@ -75,7 +75,7 @@ func TestChipnetActivationHeaders(t *testing.T) {
 	t.Parallel()
 
 	headers := chipnetHeaders(t)
-	limit := headers[len(headers)-1].Timestamp.Add(time.Hour)
+	now := headers[len(headers)-1].Timestamp
 	list := headerlist.NewBoundedMemoryChain(100)
 	bm := &blockManager{
 		server:     &ChainService{chainParams: chaincfg.ChipNetParams},
@@ -86,7 +86,7 @@ func TestChipnetActivationHeaders(t *testing.T) {
 
 		// The median time takes 11 headers.
 		if i >= 11 {
-			err := bm.checkHeaderSanity(&headers[i], limit, false)
+			err := bm.checkHeaderSanity(&headers[i], now, false)
 			if err != nil {
 				t.Fatalf("header %d: %v", height, err)
 			}

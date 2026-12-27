@@ -1,6 +1,7 @@
 package neutrino
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -39,7 +40,7 @@ func TestHeaderAfterMedianTime(t *testing.T) {
 	defer cleanUp()
 
 	start := time.Unix(1700000000, 0)
-	limit := start.Add(24 * time.Hour)
+	now := start.Add(24 * time.Hour)
 	// The median of the last 11 is 50 minutes.
 	chain := headersAt(t, bm.headerList.Back().Header.BlockHash(), start,
 		0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100)
@@ -51,7 +52,7 @@ func TestHeaderAfterMedianTime(t *testing.T) {
 			list.PushBack(*bm.headerList.Front())
 		}
 		for i, header := range chain {
-			if err := bm.checkHeaderSanity(header, limit, reorg); err != nil {
+			if err := bm.checkHeaderSanity(header, now, reorg); err != nil {
 				t.Fatalf("reorg %v: header %d: %v", reorg, i+1, err)
 			}
 			list.PushBack(headerlist.Node{
@@ -64,7 +65,7 @@ func TestHeaderAfterMedianTime(t *testing.T) {
 			valid   bool
 		}{{49, false}, {50, false}, {51, true}, {110, true}} {
 			header := headersAt(t, tip, start, test.minutes)[0]
-			err := bm.checkHeaderSanity(header, limit, reorg)
+			err := bm.checkHeaderSanity(header, now, reorg)
 			if (err == nil) != test.valid {
 				t.Errorf("reorg %v: header at %d minutes: %v, want "+
 					"valid %v", reorg, test.minutes, err, test.valid)
@@ -220,5 +221,40 @@ func TestReorgHeaderTooNew(t *testing.T) {
 	// A branch with less work and nothing too new still does.
 	if !h.send(headersAt(t, genesis, start, 5), more[2], 3) {
 		t.Error("a branch with less work kept its peer")
+	}
+}
+
+// TestHeaderTimeLimit checks how far ahead of our clock a header's time may be: 2
+// hours, and 12 minutes once 1-minute blocks are active, which is told by the
+// median time of the blocks before it.
+func TestHeaderTimeLimit(t *testing.T) {
+	t.Parallel()
+
+	start := time.Unix(1700000000, 0)
+	for _, test := range []struct {
+		name       string
+		activation time.Time
+		limit      time.Duration
+	}{
+		{"before", start.Add(51 * time.Minute), 2 * time.Hour},
+		{"after", start.Add(50 * time.Minute), 12 * time.Minute},
+	} {
+		h := newHeadersTest(t, start.Add(100*time.Minute))
+		h.bm.server.chainParams.Upgrade2027ActivationTime = uint64(test.activation.Unix())
+		// The median of the last 11 is 50 minutes.
+		chain := headersAt(t, h.bm.headerList.Back().Header.BlockHash(),
+			start, 0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100)
+		h.send(chain, chain[10], 11)
+
+		tip := chain[10].BlockHash()
+		for _, over := range []time.Duration{0, time.Second} {
+			header := mineTestHeader(t, tip,
+				h.clock.now.Add(test.limit+over), 1)
+			err := h.bm.checkHeaderSanity(header, h.clock.now, false)
+			if errors.Is(err, errHeaderTooNew) != (over > 0) {
+				t.Errorf("%s: %v past %v: %v", test.name, over,
+					test.limit, err)
+			}
+		}
 	}
 }
