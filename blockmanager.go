@@ -3184,6 +3184,10 @@ func (b *blockManager) checkHeaderSanity(blockHeader *wire.BlockHeader,
 	if err != nil {
 		return err
 	}
+	if blockHeader.Bits != diff {
+		return fmt.Errorf("block difficulty of %08x is not the required "+
+			"%08x", blockHeader.Bits, diff)
+	}
 	stubBlock := bchutil.NewBlock(&wire.MsgBlock{
 		Header: *blockHeader,
 	})

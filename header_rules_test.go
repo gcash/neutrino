@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gcash/bchd/blockchain"
 	"github.com/gcash/bchd/chaincfg/chainhash"
 	"github.com/gcash/bchd/peer"
 	"github.com/gcash/bchd/wire"
@@ -292,6 +293,38 @@ func TestPrevTestNetDifficulty(t *testing.T) {
 		if got != bits {
 			t.Errorf("after %d blocks with the minimum difficulty: "+
 				"%08x, want %08x", minBlocks, got, bits)
+		}
+	}
+}
+
+// TestHeaderDifficulty checks that a header must state the difficulty required of it,
+// not an easier or a harder one, even if its hash has the work for it.
+func TestHeaderDifficulty(t *testing.T) {
+	t.Parallel()
+
+	bm, _, _, cleanUp, err := setupBlockManager()
+	if err != nil {
+		t.Fatalf("unable to set up block manager: %v", err)
+	}
+	defer cleanUp()
+
+	start := time.Unix(1700000000, 0)
+	genesis := bm.headerList.Back().Header
+	for _, bits := range []uint32{genesis.Bits - 1, genesis.Bits, genesis.Bits + 1} {
+		header := *headersAt(t, genesis.BlockHash(), start, 0)[0]
+		header.Bits = bits
+		target := blockchain.CompactToBig(genesis.Bits - 1)
+		for {
+			hash := header.BlockHash()
+			if blockchain.HashToBig(&hash).Cmp(target) <= 0 {
+				break
+			}
+			header.Nonce++
+		}
+		err := bm.checkHeaderSanity(&header, start, false)
+		if (err == nil) != (bits == genesis.Bits) {
+			t.Errorf("difficulty %08x where %08x is required: %v", bits,
+				genesis.Bits, err)
 		}
 	}
 }
