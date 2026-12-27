@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -3155,12 +3156,53 @@ func (b *blockManager) checkHeaderSanity(blockHeader *wire.BlockHeader,
 	if err != nil {
 		return err
 	}
+	// Ensure the block time is after the median time of the blocks before it,
+	// so that the median time never goes back along a chain.
+	hList := b.headerList
+	if reorgAttempt {
+		hList = b.reorgList
+	}
+	if lastNode := hList.Back(); lastNode != nil {
+		medianTime := pastMedianTime(lastNode)
+		if !blockHeader.Timestamp.After(medianTime) {
+			return fmt.Errorf("block timestamp of %v is not after "+
+				"the median time %v of the blocks before it",
+				blockHeader.Timestamp, medianTime)
+		}
+	}
 	// Ensure the block time is not too far in the future.
 	if blockHeader.Timestamp.After(maxTimestamp) {
 		return fmt.Errorf("block timestamp of %v is too far in the "+
 			"future", blockHeader.Timestamp)
 	}
 	return nil
+}
+
+// medianHeaders returns the headers whose median time is the median time past of
+// the node: its own and the ones before it, up to headerfs.MedianTimeBlocks of
+// them, or fewer when the list has no more.
+func medianHeaders(node *headerlist.Node) []*wire.BlockHeader {
+	headers := make([]*wire.BlockHeader, 0, headerfs.MedianTimeBlocks)
+	for n := node; n != nil && len(headers) < headerfs.MedianTimeBlocks; n = n.Prev() {
+		headers = append(headers, &n.Header)
+	}
+	return headers
+}
+
+// medianTime returns the median time of the headers.  As in the consensus rules,
+// it is the later of the middle two for an even number of headers.
+func medianTime(headers []*wire.BlockHeader) time.Time {
+	times := make([]int64, 0, headerfs.MedianTimeBlocks)
+	for _, header := range headers {
+		times = append(times, header.Timestamp.Unix())
+	}
+	slices.Sort(times)
+	return time.Unix(times[len(times)/2], 0)
+}
+
+// pastMedianTime returns the median time past of the node.
+func pastMedianTime(node *headerlist.Node) time.Time {
+	return medianTime(medianHeaders(node))
 }
 
 // selectDifficultyAdjustmentAlgorithm returns the difficulty adjustment algorithm that
