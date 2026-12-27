@@ -1009,9 +1009,10 @@ func TestNeutrinoSync(t *testing.T) {
 	rpcLogger.SetLevel(logLevel)
 	rpcclient.UseLogger(rpcLogger)
 
-	// Create a bchd SimNet node and generate 800 blocks
+	// Create a bchd SimNet node and generate 800 blocks.  The nodes switch
+	// to longer chains from deep down, which bchd parks unless told not to.
 	h1, err := rpctest.New(
-		&chaincfg.SimNetParams, nil, []string{"--txindex"},
+		&chaincfg.SimNetParams, nil, []string{"--txindex", "--noparkdeepreorg"},
 	)
 	if err != nil {
 		t.Fatalf("Couldn't create harness: %s", err)
@@ -1028,7 +1029,7 @@ func TestNeutrinoSync(t *testing.T) {
 
 	// Create a second bchd SimNet node
 	h2, err := rpctest.New(
-		&chaincfg.SimNetParams, nil, []string{"--txindex"},
+		&chaincfg.SimNetParams, nil, []string{"--txindex", "--noparkdeepreorg"},
 	)
 	if err != nil {
 		t.Fatalf("Couldn't create harness: %s", err)
@@ -1041,7 +1042,7 @@ func TestNeutrinoSync(t *testing.T) {
 
 	// Create a third bchd SimNet node and generate 1200 blocks
 	h3, err := rpctest.New(
-		&chaincfg.SimNetParams, nil, []string{"--txindex"},
+		&chaincfg.SimNetParams, nil, []string{"--txindex", "--noparkdeepreorg"},
 	)
 	if err != nil {
 		t.Fatalf("Couldn't create harness: %s", err)
