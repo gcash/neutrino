@@ -258,3 +258,40 @@ func TestHeaderTimeLimit(t *testing.T) {
 		}
 	}
 }
+
+// TestPrevTestNetDifficulty checks that the difficulty of a block that can't have
+// the minimum one of the test networks is that of the last block without it, however
+// many blocks with it follow that one.
+func TestPrevTestNetDifficulty(t *testing.T) {
+	t.Parallel()
+
+	bm, _, _, cleanUp, err := setupBlockManager()
+	if err != nil {
+		t.Fatalf("unable to set up block manager: %v", err)
+	}
+	defer cleanUp()
+
+	minBits := bm.server.chainParams.PowLimitBits
+	const bits = 0x1c123456
+	for minBlocks := 0; minBlocks < 4; minBlocks++ {
+		// The first block is right after a retarget one.
+		first := bm.blocksPerRetarget + 1
+		_ = bm.headerList.ResetHeaderState(headerlist.Node{
+			Header: wire.BlockHeader{Bits: bits}, Height: first,
+		}, nil)
+		for i := 1; i <= minBlocks; i++ {
+			bm.headerList.PushBack(headerlist.Node{
+				Header: wire.BlockHeader{Bits: minBits},
+				Height: first + int32(i),
+			})
+		}
+		got, err := bm.findPrevTestNetDifficulty(bm.headerList)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != bits {
+			t.Errorf("after %d blocks with the minimum difficulty: "+
+				"%08x, want %08x", minBlocks, got, bits)
+		}
+	}
+}

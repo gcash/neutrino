@@ -3594,6 +3594,7 @@ func (b *blockManager) findPrevTestNetDifficulty(hList headerlist.Chain) (uint32
 		iterHeight--
 		el := iterEl.Prev()
 		if el != nil {
+			iterEl = el
 			iterNode = &el.Header
 		} else {
 			node, err := b.server.BlockHeaders.FetchHeaderByHeight(
