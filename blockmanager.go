@@ -70,6 +70,11 @@ const (
 	difficultyAdjustmentWindow = 144
 )
 
+// errHeaderTooNew is what checkHeaderSanity returns for a header that breaks no
+// rule but the one on how far ahead of our clock its time may be, so that it may
+// be valid later, and the peer that sent it isn't at fault if our clock is slow.
+var errHeaderTooNew = errors.New("block timestamp is too far in the future")
+
 // filterStoreLookup
 //
 //nolint:unused // retained for future use.
@@ -2798,10 +2803,12 @@ func (b *blockManager) handleHeadersMsg(hmsg *headersMsg) {
 	// Process all of the received headers ensuring each one connects to
 	// the previous and that checkpoints match.
 	receivedCheckpoint := false
+	tooNew := false
 	var (
 		finalHash   *chainhash.Hash
 		finalHeight int32
 	)
+headerLoop:
 	for i, blockHeader := range msg.Headers {
 		blockHash := blockHeader.BlockHash()
 		finalHash = &blockHash
@@ -2825,6 +2832,15 @@ func (b *blockManager) handleHeadersMsg(hmsg *headersMsg) {
 		if prevHash.IsEqual(&blockHeader.PrevBlock) {
 			err := b.checkHeaderSanity(blockHeader, maxTimestamp,
 				false)
+			if errors.Is(err, errHeaderTooNew) {
+				// Keep the headers before this one, and leave
+				// it and those after it for later.
+				b.skipTooNewHeader(hmsg.peer, prevNode.Height+1, err)
+				tooNew = true
+				finalHash = &prevHash
+				finalHeight = prevNode.Height
+				break headerLoop
+			}
 			if err != nil {
 				log.Warnf("Header %d doesn't pass sanity check: "+
 					"%s -- disconnecting peer", prevNode.Height+1, err)
@@ -2935,6 +2951,13 @@ func (b *blockManager) handleHeadersMsg(hmsg *headersMsg) {
 			for j, reorgHeader := range msg.Headers[i:] {
 				err = b.checkHeaderSanity(reorgHeader,
 					maxTimestamp, true)
+				if errors.Is(err, errHeaderTooNew) {
+					// The branch counts up to here for now.
+					b.skipTooNewHeader(hmsg.peer,
+						int32(backHeight+1)+int32(j), err)
+					tooNew = true
+					break
+				}
 				if err != nil {
 					log.Warnf("Header %d doesn't pass sanity"+
 						" check: %s -- disconnecting "+
@@ -2988,6 +3011,10 @@ func (b *blockManager) handleHeadersMsg(hmsg *headersMsg) {
 			// the known chain.
 			switch knownWork.Cmp(totalWork) {
 			case 1:
+				// It may have more once we take the rest of it.
+				if tooNew {
+					return
+				}
 				log.Warnf("Reorg attempt that has less work "+
 					"than known chain from peer %s -- "+
 					"disconnecting", hmsg.peer.Addr())
@@ -3074,6 +3101,11 @@ func (b *blockManager) handleHeadersMsg(hmsg *headersMsg) {
 		}
 	}
 
+	// Nothing changed if the first header was already too new.
+	if tooNew && *finalHash == b.headerTipHash {
+		return
+	}
+
 	log.Tracef("Writing header batch of %v block headers",
 		len(headerWriteBatch))
 
@@ -3094,8 +3126,12 @@ func (b *blockManager) handleHeadersMsg(hmsg *headersMsg) {
 	}
 
 	// If not current, request the next batch of headers starting from the
-	// latest known header and ending with the next checkpoint.
-	if b.server.chainParams.Net == chaincfg.SimNetParams.Net || !b.BlockHeadersSynced() {
+	// latest known header and ending with the next checkpoint.  A peer whose
+	// next header is too new would only send it again, so we ask for it once
+	// a block is announced.
+	if !tooNew && (b.server.chainParams.Net == chaincfg.SimNetParams.Net ||
+		!b.BlockHeadersSynced()) {
+
 		locator := blockchain.BlockLocator([]*chainhash.Hash{finalHash})
 		nextHash := zeroHash
 		if b.nextCheckpoint != nil {
@@ -3121,6 +3157,16 @@ func (b *blockManager) handleHeadersMsg(hmsg *headersMsg) {
 	// Clear the mempool to free up memory. This may mean we might receive
 	// transactions we've previously downloaded but this is rather unlikely.
 	b.server.mempool.Clear()
+}
+
+// skipTooNewHeader logs that a header the peer sent is left for later, as it's too
+// far ahead of our clock, and has us ask for it again once the peer, or another
+// one, announces a block, even if that repeats the last request.
+func (b *blockManager) skipTooNewHeader(sp *ServerPeer, height int32, err error) {
+	log.Warnf("Leaving header %d from peer %s for later, is the clock "+
+		"right? %v", height, sp.Addr(), err)
+	sp.AllowRepeatedRequests()
+	b.lastRequested = chainhash.Hash{}
 }
 
 // areHeadersConnected returns true if each of the passed block headers builds
@@ -3166,10 +3212,10 @@ func (b *blockManager) checkHeaderSanity(blockHeader *wire.BlockHeader,
 				blockHeader.Timestamp, medianTime)
 		}
 	}
-	// Ensure the block time is not too far in the future.
+	// Ensure the block time is not too far in the future.  This comes last, as
+	// a header with this error alone may be valid later.
 	if blockHeader.Timestamp.After(maxTimestamp) {
-		return fmt.Errorf("block timestamp of %v is too far in the "+
-			"future", blockHeader.Timestamp)
+		return fmt.Errorf("%w: %v", errHeaderTooNew, blockHeader.Timestamp)
 	}
 	return nil
 }

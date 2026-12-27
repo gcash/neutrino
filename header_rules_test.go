@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/gcash/bchd/chaincfg/chainhash"
+	"github.com/gcash/bchd/peer"
 	"github.com/gcash/bchd/wire"
 	"github.com/gcash/neutrino/headerlist"
 )
@@ -69,5 +70,155 @@ func TestHeaderAfterMedianTime(t *testing.T) {
 					"valid %v", reorg, test.minutes, err, test.valid)
 			}
 		}
+	}
+}
+
+// setClock is a time source whose clock the test sets.
+type setClock struct{ now time.Time }
+
+func (c *setClock) AdjustedTime() time.Time         { return c.now }
+func (c *setClock) AddTimeSample(string, time.Time) {}
+func (c *setClock) Offset() time.Duration           { return 0 }
+
+// headersTest is a block manager with a clock the test sets, that peers send
+// headers to.
+type headersTest struct {
+	*testing.T
+	bm    *blockManager
+	clock *setClock
+}
+
+func newHeadersTest(t *testing.T, now time.Time) *headersTest {
+	bm, _, _, cleanUp, err := setupBlockManager()
+	if err != nil {
+		t.Fatalf("unable to set up block manager: %v", err)
+	}
+	clock := &setClock{now}
+	bm.server.blockManager = bm
+	bm.server.timeSource = clock
+	bm.server.mempool = NewMempool()
+
+	// Take the notifications of blocks that a reorg disconnects.
+	quit, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-bm.blockNtfnChan:
+			case <-quit:
+				return
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		close(quit)
+		<-done
+		cleanUp()
+	})
+	return &headersTest{T: t, bm: bm, clock: clock}
+}
+
+// send has a new peer send the headers, checks that they leave the chain ending
+// with tip at the height, and returns whether the peer was disconnected.
+func (h *headersTest) send(headers []*wire.BlockHeader, tip *wire.BlockHeader,
+	height uint32) bool {
+
+	h.Helper()
+	sp := newServerPeer(h.bm.server, false)
+	var err error
+	sp.Peer, err = peer.NewOutboundPeer(newPeerConfig(sp), "127.0.0.1:18555")
+	if err != nil {
+		h.Fatal(err)
+	}
+	msg := wire.NewMsgHeaders()
+	for _, header := range headers {
+		if err := msg.AddBlockHeader(header); err != nil {
+			h.Fatal(err)
+		}
+	}
+	h.bm.handleHeadersMsg(&headersMsg{headers: msg, peer: sp})
+
+	stored, storedHeight, err := h.bm.server.BlockHeaders.ChainTip()
+	if err != nil {
+		h.Fatal(err)
+	}
+	if stored.BlockHash() != tip.BlockHash() || storedHeight != height {
+		h.Fatalf("tip %v at %d, want %v at %d", stored.BlockHash(),
+			storedHeight, tip.BlockHash(), height)
+	}
+	if h.bm.headerTipHash != tip.BlockHash() || h.bm.headerTip != height {
+		h.Fatalf("block manager has tip %v at %d, want %v at %d",
+			h.bm.headerTipHash, h.bm.headerTip, tip.BlockHash(), height)
+	}
+
+	disconnected := make(chan struct{})
+	go func() {
+		sp.WaitForDisconnect()
+		close(disconnected)
+	}()
+	select {
+	case <-disconnected:
+		return true
+	case <-time.After(50 * time.Millisecond):
+		sp.Disconnect()
+		return false
+	}
+}
+
+// TestHeaderTooNew checks that a header too far ahead of our clock doesn't cost the
+// peer that sent it its connection, that the headers before it are kept, and that
+// it's taken once our clock allows it.
+func TestHeaderTooNew(t *testing.T) {
+	t.Parallel()
+
+	start := time.Unix(1700000000, 0)
+	h := newHeadersTest(t, start.Add(10*time.Minute))
+	genesis := &h.bm.headerList.Back().Header
+	chain := headersAt(t, genesis.BlockHash(), start, 0, 10, 300, 310)
+
+	if h.send(chain, chain[1], 2) {
+		t.Error("a header too new disconnected the peer")
+	}
+	if h.send(chain[2:], chain[1], 2) {
+		t.Error("a header too new disconnected the peer that sent only it")
+	}
+
+	// One that breaks another rule too does.
+	bad := *chain[2]
+	bad.Bits++
+	if !h.send([]*wire.BlockHeader{&bad}, chain[1], 2) {
+		t.Error("a header with the wrong difficulty kept its peer")
+	}
+
+	h.clock.now = start.Add(5 * time.Hour)
+	if h.send(chain[2:], chain[3], 4) {
+		t.Error("the headers disconnected the peer once they weren't too new")
+	}
+}
+
+// TestReorgHeaderTooNew checks that a branch whose headers are partly too new
+// counts up to the first of those, and that its peer isn't disconnected for sending
+// one that has less work so far.
+func TestReorgHeaderTooNew(t *testing.T) {
+	t.Parallel()
+
+	start := time.Unix(1700000000, 0)
+	h := newHeadersTest(t, start.Add(10*time.Minute))
+	genesis := h.bm.headerList.Back().Header.BlockHash()
+	known := headersAt(t, genesis, start, 0, 10)
+	h.send(known, known[1], 2)
+
+	less := headersAt(t, genesis, start, 1, 300, 310)
+	if h.send(less, known[1], 2) {
+		t.Error("a branch with too new headers disconnected its peer")
+	}
+	more := headersAt(t, genesis, start, 2, 3, 4, 300)
+	if h.send(more, more[2], 3) {
+		t.Error("a branch that ends with a too new header disconnected its peer")
+	}
+
+	// A branch with less work and nothing too new still does.
+	if !h.send(headersAt(t, genesis, start, 5), more[2], 3) {
+		t.Error("a branch with less work kept its peer")
 	}
 }
