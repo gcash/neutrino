@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/gcash/bchd/blockchain"
+	"github.com/gcash/bchd/chaincfg"
 	"github.com/gcash/bchd/chaincfg/chainhash"
 	"github.com/gcash/bchd/peer"
 	"github.com/gcash/bchd/wire"
@@ -326,5 +327,44 @@ func TestHeaderDifficulty(t *testing.T) {
 			t.Errorf("difficulty %08x where %08x is required: %v", bits,
 				genesis.Bits, err)
 		}
+	}
+}
+
+// TestKnownHeadersKeepTip checks that headers we already have, as every peer but the
+// first sends for a new block, leave the block manager's tip as it is.
+func TestKnownHeadersKeepTip(t *testing.T) {
+	t.Parallel()
+
+	start := time.Unix(1700000000, 0)
+	h := newHeadersTest(t, start.Add(time.Hour))
+	genesis := h.bm.headerList.Back().Header.BlockHash()
+	chain := headersAt(t, genesis, start, 0, 10, 20)
+	for _, headers := range [][]*wire.BlockHeader{chain, chain[2:], chain[:2]} {
+		if h.send(headers, chain[2], 3) {
+			t.Error("known headers disconnected their peer")
+		}
+	}
+}
+
+// TestOneHeaderReorg checks that the block manager has the new tip after a reorg to a
+// branch of a single header, which has more work than the one it replaces when that
+// one has the minimum difficulty of the test networks.
+func TestOneHeaderReorg(t *testing.T) {
+	t.Parallel()
+
+	start := chaincfg.SimNetParams.GenesisBlock.Header.Timestamp
+	h := newHeadersTest(t, start.Add(time.Hour))
+	params := &h.bm.server.chainParams
+	params.NoDifficultyAdjustment = false
+	params.PowLimitBits = 0x2100ffff
+	genesis := h.bm.headerList.Back().Header.BlockHash()
+
+	easy := headersAt(t, genesis, start, 60)[0]
+	easy.Bits = params.PowLimitBits
+	h.send([]*wire.BlockHeader{easy}, easy, 1)
+
+	hard := headersAt(t, genesis, start, 1)
+	if h.send(hard, hard[0], 1) {
+		t.Error("a branch with more work disconnected its peer")
 	}
 }

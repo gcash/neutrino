@@ -2799,10 +2799,7 @@ func (b *blockManager) handleHeadersMsg(hmsg *headersMsg) {
 	// the previous and that checkpoints match.
 	receivedCheckpoint := false
 	tooNew := false
-	var (
-		finalHash   *chainhash.Hash
-		finalHeight int32
-	)
+	var finalHash *chainhash.Hash
 headerLoop:
 	for i, blockHeader := range msg.Headers {
 		blockHash := blockHeader.BlockHash()
@@ -2831,8 +2828,6 @@ headerLoop:
 				// it and those after it for later.
 				b.skipTooNewHeader(hmsg.peer, prevNode.Height+1, err)
 				tooNew = true
-				finalHash = &prevHash
-				finalHeight = prevNode.Height
 				break headerLoop
 			}
 			if err != nil {
@@ -2844,7 +2839,6 @@ headerLoop:
 
 			node.Height = prevNode.Height + 1
 			node.SetPrev(prevNode)
-			finalHeight = node.Height
 
 			// This header checks out, so we'll add it to our write
 			// batch.
@@ -3094,8 +3088,13 @@ headerLoop:
 		}
 	}
 
+	// The message may end with headers we already had, or with ones we left
+	// for later, so the tip is the end of our list, not of the message.
+	tip := b.headerList.Back()
+	tipHash := tip.Header.BlockHash()
+
 	// Nothing changed if the first header was already too new.
-	if tooNew && *finalHash == b.headerTipHash {
+	if tooNew && tipHash == b.headerTipHash {
 		return
 	}
 
@@ -3115,7 +3114,7 @@ headerLoop:
 
 	// When this header is a checkpoint, find the next checkpoint.
 	if receivedCheckpoint {
-		b.nextCheckpoint = b.findNextHeaderCheckpoint(finalHeight)
+		b.nextCheckpoint = b.findNextHeaderCheckpoint(tip.Height)
 	}
 
 	// If not current, request the next batch of headers starting from the
@@ -3142,8 +3141,8 @@ headerLoop:
 	// new signal to notify any waiting sub-systems that they can now maybe
 	// proceed do to us extending the header chain.
 	b.newHeadersMtx.Lock()
-	b.headerTip = uint32(finalHeight)
-	b.headerTipHash = *finalHash
+	b.headerTip = uint32(tip.Height)
+	b.headerTipHash = tipHash
 	b.newHeadersMtx.Unlock()
 	b.newHeadersSignal.Broadcast()
 
