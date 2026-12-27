@@ -68,16 +68,6 @@ const (
 	// to n-144 as that is the first of the three candidate blocks and we will use it
 	// to fetch the previous two.
 	difficultyAdjustmentWindow = 144
-
-	// idealBlockTime is used by the Asert difficulty adjustment algorithm. It equals
-	// 10 minutes between blocks.
-	idealBlockTime = 600
-
-	// radix is used by the Asert difficulty adjustment algorithm.
-	radix = 65536
-
-	// rbits is the number of bits after the radix for fixed-point math
-	rbits = 16
 )
 
 // filterStoreLookup
@@ -277,6 +267,12 @@ type blockManager struct {
 	startHeader    *headerlist.Node
 	nextCheckpoint *chaincfg.Checkpoint
 	lastRequested  chainhash.Hash
+
+	// upgrade2027Tip is the last header after which the blocks are 1-minute
+	// ones that upgrade2027Schedule was asked about, and upgrade2027Height
+	// the height of the activation block of its branch.
+	upgrade2027Tip    chainhash.Hash
+	upgrade2027Height int32
 
 	minRetargetTimespan int64 // target timespan / adjustment factor
 	maxRetargetTimespan int64 // target timespan * adjustment factor
@@ -3272,76 +3268,48 @@ func (b *blockManager) calcNextRequiredDifficulty(newBlockTime time.Time,
 	case blockchain.DifficultyDAA:
 		return b.calcDAARequiredDifficulty(lastNode, newBlockTime)
 	case blockchain.DifficultyAsert:
-		return b.calcAsertRequiredDifficulty(lastNode,
-			b.server.chainParams.AsertDifficultyAnchorHeight,
-			b.server.chainParams.AsertDifficultyAnchorParentTimestamp,
-			b.server.chainParams.AsertDifficultyAnchorBits,
-			newBlockTime)
+		return b.calcAsertRequiredDifficulty(lastNode, newBlockTime)
 	}
 	return 0, errors.New("unknown difficulty algorithm")
 }
 
-func (b *blockManager) calcAsertRequiredDifficulty(lastNode *headerlist.Node, _ int32, _ int64, _ uint32, newBlockTime time.Time) (uint32, error) {
-	// For networks that support it, allow special reduction of the
-	// required difficulty once too much time has elapsed without
-	// mining a block.
-	if b.server.chainParams.ReduceMinDifficulty {
-		// Return minimum difficulty when more than the desired
-		// amount of time has elapsed without mining a block.
-		reductionTime := int64(b.server.chainParams.MinDiffReductionTime /
-			time.Second)
-		allowMinTime := lastNode.Header.Timestamp.Unix() + reductionTime
-		if newBlockTime.Unix() > allowMinTime {
-			return b.server.chainParams.PowLimitBits, nil
-		}
+// calcAsertRequiredDifficulty calculates the difficulty that ASERT requires of
+// the block after lastNode.  It counts the time that the blocks since the anchor
+// block should have taken in ticks, seconds, as blocks take 10 minutes up to the
+// activation block of the 2027 upgrade and 1 minute after it.
+func (b *blockManager) calcAsertRequiredDifficulty(lastNode *headerlist.Node,
+	newBlockTime time.Time) (uint32, error) {
+
+	params := &b.server.chainParams
+	schedule, err := b.upgrade2027Schedule(lastNode)
+	if err != nil {
+		return 0, err
+	}
+	interval := schedule.NextBlockInterval(lastNode.Height)
+
+	// Only a chain that activated 1-minute blocks before the anchor block
+	// has fewer ticks than it, and no valid one did.
+	ticks := schedule.HeightToTicks(lastNode.Height) -
+		int64(params.AsertDifficultyAnchorHeight)*blockchain.LegacyBlockInterval
+	if ticks < 0 {
+		return 0, fmt.Errorf("block %d has fewer ticks than the anchor "+
+			"block of the difficulty", lastNode.Height)
 	}
 
-	target := blockchain.CompactToBig(b.server.chainParams.AsertDifficultyAnchorBits)
+	// For networks that support it, allow the minimum difficulty once more
+	// than two target intervals have passed without a block.
+	if params.ReduceMinDifficulty &&
+		newBlockTime.Unix() > lastNode.Header.Timestamp.Unix()+2*interval {
 
-	tDelta := lastNode.Header.Timestamp.Unix() - b.server.chainParams.AsertDifficultyAnchorParentTimestamp
-	hDelta := lastNode.Height - b.server.chainParams.AsertDifficultyAnchorHeight
-	bigRadix := big.NewInt(radix)
-
-	// exponent = int(((time_diff - IDEAL_BLOCK_TIME * (height_diff + 1)) * RADIX) / HALFLIFE)
-	exponent := new(big.Int).Sub(big.NewInt(tDelta), new(big.Int).Mul(big.NewInt(int64(idealBlockTime)), new(big.Int).Add(big.NewInt(int64(hDelta)), big.NewInt(1))))
-	exponent.Mul(exponent, bigRadix)
-	exponent.Quo(exponent, big.NewInt(b.server.chainParams.AsertDifficultyHalflife))
-
-	// shifts = exponent >> RBITS
-	shifts := new(big.Int).Rsh(exponent, rbits)
-
-	// exponent -= shifts * RADIX
-	exponent.Sub(exponent, new(big.Int).Mul(shifts, bigRadix))
-
-	//  target *= RADIX + ((195766423245049 * exponent + 971821376 * exponent**2 + 5127 * exponent**3 + 2**47) >> (RBITS * 3))
-	factor := new(big.Int).Mul(big.NewInt(195766423245049), exponent)
-	factor.Add(factor, new(big.Int).Mul(big.NewInt(971821376), new(big.Int).Exp(exponent, big.NewInt(2), nil)))
-	factor.Add(factor, new(big.Int).Mul(big.NewInt(5127), new(big.Int).Exp(exponent, big.NewInt(3), nil)))
-	factor.Add(factor, new(big.Int).Exp(big.NewInt(2), big.NewInt(47), nil))
-	factor.Rsh(factor, rbits*3)
-
-	target.Mul(target, new(big.Int).Add(bigRadix, factor))
-
-	// if shifts < 0: target >>= -shifts else: target <<= shifts
-	if shifts.Cmp(big.NewInt(0)) < 0 {
-		target = target.Rsh(target, uint(-shifts.Int64()))
-	} else {
-		target = target.Lsh(target, uint(shifts.Int64()))
+		return params.PowLimitBits, nil
 	}
 
-	// target >>= RBITS
-	target.Rsh(target, rbits)
-
-	// If target is zero
-	if target.Cmp(big.NewInt(0)) == 0 {
-		return blockchain.BigToCompact(big.NewInt(1)), nil
-	}
-
-	if target.Cmp(b.server.chainParams.PowLimit) > 0 {
-		// Return softest target
-		return b.server.chainParams.PowLimitBits, nil
-	}
-
+	target := blockchain.CalcAsertTarget(
+		blockchain.CompactToBig(params.AsertDifficultyAnchorBits),
+		blockchain.LegacyBlockInterval, interval,
+		lastNode.Header.Timestamp.Unix()-params.AsertDifficultyAnchorParentTimestamp,
+		ticks, params.AsertDifficultyHalflife, params.PowLimit,
+	)
 	return blockchain.BigToCompact(target), nil
 }
 
