@@ -289,6 +289,104 @@ func (s *ChainService) fetchScriptRange(peer string, blockHash chainhash.Hash,
 // announced another than the filter the others back didn't answer.
 var errScriptDisputeUnsettled = errors.New("script filter dispute not settled")
 
+// errScriptDisputeReorg is returned when the disputed block leaves our chain
+// while settling a script filter dispute, so no peer is blamed.
+var errScriptDisputeReorg = errors.New("disputed block left our chain")
+
+// scriptDisputeSilentTries is how many unsettled disputes in a row a synced
+// peer may stay silent for before it is disconnected without a ban.
+const scriptDisputeSilentTries = 3
+
+// scriptSilentPeer records how many consecutive unsettled disputes a specific
+// peer connection has stayed silent for.
+type scriptSilentPeer struct {
+	id    any
+	tries int
+}
+
+// blockInChain reports whether blockHash is still in our block header chain at
+// height.
+func (b *blockManager) blockInChain(blockHash chainhash.Hash, height uint32) bool {
+	hdr, err := b.server.BlockHeaders.FetchHeaderByHeight(height)
+	return err == nil && hdr.BlockHash() == blockHash
+}
+
+// mergeUniquePeers returns the unique peers in first and second that are not
+// in exclude.
+func mergeUniquePeers(first, second, exclude []string) []string {
+	var out []string
+	for _, list := range [][]string{first, second} {
+		for _, peer := range list {
+			if slices.Contains(exclude, peer) || slices.Contains(out, peer) {
+				continue
+			}
+			out = append(out, peer)
+		}
+	}
+	return out
+}
+
+// recordSilentScriptPeers updates consecutive silence streaks for peers in a
+// script filter dispute and disconnects (without banning) synced peers that
+// stay silent for scriptDisputeSilentTries unsettled disputes in a row.
+func (b *blockManager) recordSilentScriptPeers(height uint32, blockHash chainhash.Hash,
+	claims map[string]chainhash.Hash, badPeers, silentPeers []string, unsettled bool) {
+
+	type peerState struct {
+		connected bool
+		synced    bool
+		id        any
+	}
+	// Check peer state before taking scriptDisputeSilentMtx.
+	states := make(map[string]peerState, len(silentPeers))
+	if unsettled {
+		for _, peer := range silentPeers {
+			connected, synced, id := b.scriptPeerSynced(peer, height)
+			states[peer] = peerState{connected: connected, synced: synced, id: id}
+		}
+	}
+
+	var toDisconnect []string
+	b.scriptDisputeSilentMtx.Lock()
+	for peer := range claims {
+		if slices.Contains(badPeers, peer) || !slices.Contains(silentPeers, peer) {
+			delete(b.scriptDisputeSilent, peer)
+		}
+	}
+	if unsettled {
+		for _, peer := range silentPeers {
+			st := states[peer]
+			if !st.connected {
+				delete(b.scriptDisputeSilent, peer)
+				continue
+			}
+			if !st.synced {
+				continue
+			}
+			entry := b.scriptDisputeSilent[peer]
+			if entry.id != st.id {
+				entry = scriptSilentPeer{id: st.id}
+			}
+			entry.tries++
+			if entry.tries >= scriptDisputeSilentTries {
+				delete(b.scriptDisputeSilent, peer)
+				toDisconnect = append(toDisconnect, peer)
+			} else {
+				b.scriptDisputeSilent[peer] = entry
+			}
+		}
+	}
+	b.scriptDisputeSilentMtx.Unlock()
+
+	for _, peer := range toDisconnect {
+		log.Warnf("Disconnecting peer %v without banning after staying "+
+			"silent in %d script filter disputes (latest block %v "+
+			"at height %d)", peer, scriptDisputeSilentTries,
+			blockHash, height)
+		b.disconnectScriptPeer(peer)
+	}
+}
+
 // banScriptFilterPeers bans and disconnects peers found to serve a wrong
 // script filter.
 func (b *blockManager) banScriptFilterPeers(peers []string) {
@@ -305,10 +403,11 @@ func (b *blockManager) banScriptFilterPeers(peers []string) {
 
 // settleScriptFiltersOfPeers finds the peers at fault among those that serve
 // the given script filters for a block, with the proofs and leaves they give
-// when asked.  It returns an error, with the peers found at fault so far,
-// unless the peers it doesn't find at fault all serve one filter.
+// when asked.  It returns an error, with the peers found at fault so far and
+// the peers whose silence kept the dispute from settling, unless the peers it
+// doesn't find at fault all serve one filter.
 func (b *blockManager) settleScriptFiltersOfPeers(header *wire.BlockHeader,
-	height uint32, filters map[string]servedScriptFilter) ([]string, error) {
+	height uint32, filters map[string]servedScriptFilter) ([]string, []string, error) {
 
 	blockHash := header.BlockHash()
 	proofs := func(peer string, index uint32) (*wire.MsgCFProof, error) {
@@ -330,20 +429,24 @@ func (b *blockManager) settleScriptFiltersOfPeers(header *wire.BlockHeader,
 // scriptFiltersOfPeers fetches the script filter of a block from every peer,
 // and returns the filters of the peers for which backs returns true: those
 // whose filter gives the filter hash or header they announced.  The others
-// that served one are returned as bad.  A peer that serves none is in
-// neither: it can't be told whether it would back what it announced.
+// that served one are returned as bad, and peers that did not respond are
+// returned as silent.
 func (b *blockManager) scriptFiltersOfPeers(header *wire.BlockHeader, height uint32,
 	peers []string, backs func(peer string, f servedFilter) bool) (
-	map[string]servedScriptFilter, []string) {
+	map[string]servedScriptFilter, []string, []string) {
 
 	served := b.fetchServedFilters(height, header.BlockHash(), wire.GCSFilterScripts)
 
-	var badPeers []string
+	var (
+		badPeers    []string
+		silentPeers []string
+	)
 	filters := make(map[string]servedScriptFilter, len(peers))
 	for _, peer := range peers {
 		f, ok := served[peer]
 		if !ok {
 			log.Warnf("Peer %v did not respond to filter request", peer)
+			silentPeers = append(silentPeers, peer)
 			continue
 		}
 		if f.filter == nil {
@@ -361,7 +464,7 @@ func (b *blockManager) scriptFiltersOfPeers(header *wire.BlockHeader, height uin
 		}
 		filters[peer] = servedScriptFilter{root: f.root, filter: data}
 	}
-	return filters, badPeers
+	return filters, badPeers, silentPeers
 }
 
 // settleScriptClaims settles which of the claims peers made for a block's
@@ -380,15 +483,27 @@ func (b *blockManager) settleScriptClaims(header *wire.BlockHeader, height uint3
 	for peer := range claims {
 		peers = append(peers, peer)
 	}
-	filters, badPeers := b.scriptFiltersOfPeers(header, height, peers, backs)
+	filters, badPeers, filterSilent := b.scriptFiltersOfPeers(header, height, peers, backs)
 
 	log.Warnf("Attempting to reconcile cfheader mismatch amongst %v peers "+
 		"with their proofs", len(filters))
 
-	settledBad, err := b.settleScriptFiltersOfPeers(header, height, filters)
+	settledBad, disputeSilent, err := b.settleScriptFiltersOfPeers(header, height, filters)
 	badPeers = append(badPeers, settledBad...)
+	if errors.Is(err, errScriptDisputeReorg) ||
+		(!errors.Is(err, ErrShuttingDown) && !b.blockInChain(header.BlockHash(), height)) {
+		return chainhash.Hash{}, nil, fmt.Errorf("block %v at height %d: %w",
+			header.BlockHash(), height, errScriptDisputeReorg)
+	}
 	if err == nil {
 		err = agreedClaim(claims, badPeers)
+	}
+	silentPeers := mergeUniquePeers(filterSilent, disputeSilent, badPeers)
+	if !errors.Is(err, ErrShuttingDown) {
+		b.recordSilentScriptPeers(
+			height, header.BlockHash(), claims, badPeers,
+			silentPeers, errors.Is(err, errScriptDisputeUnsettled),
+		)
 	}
 	if err != nil {
 		b.banScriptFilterPeers(badPeers)

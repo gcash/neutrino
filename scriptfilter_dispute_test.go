@@ -293,7 +293,7 @@ func (c *disputeChain) settleAll(peers map[string]*disputePeer) (bad, unsure []s
 	fetch := func(peer string, index uint32) (*wire.MsgCFProof, error) {
 		return peers[peer].answer(index)
 	}
-	bad, unsure, err = settleScriptFilterDispute(c.block.header.BlockHash(), &c.block.header,
+	bad, unsure, _, err = settleScriptFilterDispute(c.block.header.BlockHash(), &c.block.header,
 		c.block.height, roots, fetch, c.headers, c.smallTxUntil)
 	slices.Sort(bad)
 	slices.Sort(unsure)
@@ -733,7 +733,7 @@ func (c *disputeChain) settleFiltersAll(t *testing.T, peers map[string]*disputeP
 	ranges := func(peer string, bits uint16, prefix [32]byte) (*wire.MsgCFRange, error) {
 		return peers[peer].answerRange(bits, prefix)
 	}
-	bad, err := settleScriptFilters(c.block.header.BlockHash(), &c.block.header,
+	bad, _, err := settleScriptFilters(c.block.header.BlockHash(), &c.block.header,
 		c.block.height, served, proofs, ranges, c.headers, c.smallTxUntil)
 	slices.Sort(bad)
 	return bad, err
@@ -1047,7 +1047,7 @@ func TestScriptTreeLeafCountWraps(t *testing.T) {
 			Tx:         wire.NewMsgTx(1),
 		}, nil
 	}
-	bad, unsure, err := settleScriptFilterDispute(c.block.header.BlockHash(), &c.block.header,
+	bad, unsure, _, err := settleScriptFilterDispute(c.block.header.BlockHash(), &c.block.header,
 		c.block.height, map[string]chainhash.Hash{
 			"honest": honest.root(), "liar": root,
 		}, fetch, c.headers, c.smallTxUntil)
@@ -1233,4 +1233,74 @@ func TestFetchScriptLeavesMost(t *testing.T) {
 	if asked != 1 {
 		t.Fatalf("%d ranges were asked for, want 1", asked)
 	}
+}
+
+// TestSettleScriptDisputeReorg checks that when the disputed block and the
+// funding block of a spent output leave our chain while waiting for proofs,
+// neither peer is blamed and errScriptDisputeReorg is returned.
+func TestSettleScriptDisputeReorg(t *testing.T) {
+	run := func(t *testing.T, filters bool) {
+		c := newDisputeChain(t)
+		honest := c.honest()
+		// Omit a spent-output leaf so the liar sorts past the honest
+		// peer's spent-output proof, forcing isTrueScriptLeaf to check
+		// PrevBlockHash.
+		spentIdx := -1
+		for i, leaf := range c.leaves {
+			if leaf.Kind == builder.ScriptLeafSpent ||
+				leaf.Kind == builder.ScriptLeafSpentCategory {
+				spentIdx = i
+				break
+			}
+		}
+		if spentIdx < 0 {
+			t.Fatal("dispute chain has no spent-output leaf")
+		}
+		liar := c.liar(true, func(l []builder.ScriptLeaf) []builder.ScriptLeaf {
+			return slices.Delete(l, spentIdx, spentIdx+1)
+		})
+		// Save served data before blocks are removed from c.blocks.
+		served := map[string]servedScriptFilter{
+			"honest": honest.servedFilter(t),
+			"liar":   liar.servedFilter(t),
+		}
+		roots := map[string]chainhash.Hash{
+			"honest": honest.root(),
+			"liar":   liar.root(),
+		}
+		reorged := false
+		peers := map[string]*disputePeer{"honest": honest, "liar": liar}
+		proofs := func(peer string, index uint32) (*wire.MsgCFProof, error) {
+			msg, err := peers[peer].answer(index)
+			if err == nil && !reorged && msg.Leaf.Spent() {
+				reorged = true
+				delete(c.blocks, c.block.header.BlockHash())
+				delete(c.blocks, msg.PrevBlockHash)
+			}
+			return msg, err
+		}
+		ranges := func(peer string, bits uint16, prefix [32]byte) (*wire.MsgCFRange, error) {
+			return peers[peer].answerRange(bits, prefix)
+		}
+		if filters {
+			bad, silent, err := settleScriptFilters(
+				c.block.header.BlockHash(), &c.block.header, c.block.height,
+				served, proofs, ranges, c.headers, c.smallTxUntil,
+			)
+			if !errors.Is(err, errScriptDisputeReorg) || len(bad) != 0 || len(silent) != 0 {
+				t.Fatalf("settleScriptFilters: bad=%v silent=%v err=%v", bad, silent, err)
+			}
+			return
+		}
+		bad, unsure, silent, err := settleScriptFilterDispute(
+			c.block.header.BlockHash(), &c.block.header, c.block.height,
+			roots, proofs, c.headers, c.smallTxUntil,
+		)
+		if !errors.Is(err, errScriptDisputeReorg) || len(bad) != 0 || len(unsure) != 0 || len(silent) != 0 {
+			t.Fatalf("settleScriptFilterDispute: bad=%v unsure=%v silent=%v err=%v",
+				bad, unsure, silent, err)
+		}
+	}
+	t.Run("dispute", func(t *testing.T) { run(t, false) })
+	t.Run("filters", func(t *testing.T) { run(t, true) })
 }

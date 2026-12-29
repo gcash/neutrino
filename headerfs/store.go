@@ -134,6 +134,20 @@ func FilterHeaderStoreExists(filePath string, filterType HeaderType) (bool, erro
 	}
 }
 
+// RemoveFilterHeaderStore removes the flat file of the filter headers of a
+// type if it exists, so a later open starts from genesis.
+func RemoveFilterHeaderStore(filePath string, filterType HeaderType) error {
+	name, err := headerFileName(filterType)
+	if err != nil {
+		return err
+	}
+	err = os.Remove(filepath.Join(filePath, name))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	return err
+}
+
 // newHeaderStore creates a new headerStore given an already open database, a
 // target file path for the flat-file and a particular header type. The target
 // file will be created as necessary.

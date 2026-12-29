@@ -39,6 +39,7 @@ type mockScriptPeers struct {
 	heights     map[chainhash.Hash]uint32
 	disputed    uint32
 	peers       map[string]*scriptPeer
+	onProof     func(addr string, index uint32)
 }
 
 func (m *mockScriptPeers) queryAllPeers(msg wire.Message,
@@ -83,6 +84,9 @@ func (m *mockScriptPeers) queryAllPeers(msg wire.Message,
 func (m *mockScriptPeers) fetchScriptProof(addr string, _ chainhash.Hash,
 	index uint32, _ <-chan struct{}) (*wire.MsgCFProof, error) {
 
+	if m.onProof != nil {
+		m.onProof(addr, index)
+	}
 	return m.peers[addr].tree.answer(index)
 }
 
@@ -478,4 +482,194 @@ func TestRepairScriptFilterHeaders(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestSilentScriptPeerDisconnectedWithoutBan checks that a synced peer that
+// stays silent across scriptDisputeSilentTries unsettled disputes in a row is
+// disconnected without being banned, while unsynced peers stay connected and
+// answering or reconnecting resets the streak.
+func TestSilentScriptPeerDisconnectedWithoutBan(t *testing.T) {
+	run := func(t *testing.T, mode string) {
+		rt := setupScriptRepairTest(t)
+		c := rt.chain
+		rt.addPeer(t, repairPeer1, c.honest())
+		silent := rt.addPeer(t, repairPeer2, omitLeaf(c))
+		switch mode {
+		case "proof":
+			silent.tree.silent = true
+		case "filter":
+			silent.served = nil
+		}
+
+		synced := true
+		connID := 1
+		var disconnected []string
+		rt.bm.scriptPeerSynced = func(addr string, _ uint32) (bool, bool, any) {
+			if addr == repairPeer2 {
+				return true, synced, connID
+			}
+			return true, true, 0
+		}
+		rt.bm.disconnectScriptPeer = func(addr string) {
+			disconnected = append(disconnected, addr)
+		}
+
+		for i := 1; i < scriptDisputeSilentTries; i++ {
+			_, err := rt.bm.detectBadScriptPeers(&c.block.header, c.block.height, rt.claims())
+			if !errors.Is(err, errScriptDisputeUnsettled) {
+				t.Fatalf("try %d: got %v, want errScriptDisputeUnsettled", i, err)
+			}
+			if len(disconnected) != 0 {
+				t.Fatalf("try %d: disconnected early: %v", i, disconnected)
+			}
+			rt.assertBanned(t)
+		}
+
+		_, err := rt.bm.detectBadScriptPeers(&c.block.header, c.block.height, rt.claims())
+		if !errors.Is(err, errScriptDisputeUnsettled) {
+			t.Fatalf("try %d: got %v, want errScriptDisputeUnsettled", scriptDisputeSilentTries, err)
+		}
+		if !slices.Equal(disconnected, []string{repairPeer2}) {
+			t.Fatalf("disconnected %v, want [%s]", disconnected, repairPeer2)
+		}
+		rt.assertBanned(t)
+
+		// Once the silent peer is removed, the honest peer settles cleanly.
+		delete(rt.peers.peers, repairPeer2)
+		bad, err := rt.bm.detectBadScriptPeers(&c.block.header, c.block.height, rt.claims())
+		if err != nil || len(bad) != 0 {
+			t.Fatalf("after disconnect: bad=%v err=%v", bad, err)
+		}
+	}
+
+	t.Run("silent on proof", func(t *testing.T) { run(t, "proof") })
+	t.Run("silent on filter", func(t *testing.T) { run(t, "filter") })
+
+	t.Run("unsynced peer stays connected", func(t *testing.T) {
+		rt := setupScriptRepairTest(t)
+		c := rt.chain
+		rt.addPeer(t, repairPeer1, c.honest())
+		silent := rt.addPeer(t, repairPeer2, omitLeaf(c))
+		silent.tree.silent = true
+		var disconnected []string
+		rt.bm.scriptPeerSynced = func(addr string, _ uint32) (bool, bool, any) {
+			return true, addr != repairPeer2, addr
+		}
+		rt.bm.disconnectScriptPeer = func(addr string) {
+			disconnected = append(disconnected, addr)
+		}
+		for i := 0; i < scriptDisputeSilentTries+2; i++ {
+			_, err := rt.bm.detectBadScriptPeers(&c.block.header, c.block.height, rt.claims())
+			if !errors.Is(err, errScriptDisputeUnsettled) {
+				t.Fatalf("try %d: got %v", i, err)
+			}
+		}
+		if len(disconnected) != 0 {
+			t.Fatalf("unsynced peer was disconnected: %v", disconnected)
+		}
+		rt.assertBanned(t)
+	})
+
+	t.Run("answer resets streak", func(t *testing.T) {
+		rt := setupScriptRepairTest(t)
+		c := rt.chain
+		rt.addPeer(t, repairPeer1, c.honest())
+		p2 := rt.addPeer(t, repairPeer2, c.honest())
+		p2.served = nil
+		var disconnected []string
+		rt.bm.scriptPeerSynced = func(addr string, _ uint32) (bool, bool, any) {
+			return true, true, addr
+		}
+		rt.bm.disconnectScriptPeer = func(addr string) {
+			disconnected = append(disconnected, addr)
+		}
+		// Different claim forces a dispute; answering with honest filter
+		// clears the streak before we go silent again.
+		otherClaims := rt.claims()
+		otherClaims[repairPeer2] = chainhash.Hash{0xaa}
+		for i := 0; i < scriptDisputeSilentTries-1; i++ {
+			_, err := rt.bm.detectBadScriptPeers(&c.block.header, c.block.height, otherClaims)
+			if !errors.Is(err, errScriptDisputeUnsettled) {
+				t.Fatalf("silent try %d: got %v", i, err)
+			}
+		}
+		// Peer 2 now answers with its honest filter and matching claim,
+		// settling with peer 1 and clearing its streak.
+		p2.served = rt.peers.peers[repairPeer1].served
+		if _, err := rt.bm.detectBadScriptPeers(&c.block.header, c.block.height, rt.claims()); err != nil {
+			t.Fatalf("answering try: got %v", err)
+		}
+		p2.served = nil
+		for i := 0; i < scriptDisputeSilentTries-1; i++ {
+			_, err := rt.bm.detectBadScriptPeers(&c.block.header, c.block.height, otherClaims)
+			if !errors.Is(err, errScriptDisputeUnsettled) {
+				t.Fatalf("post-reset try %d: got %v", i, err)
+			}
+		}
+		if len(disconnected) != 0 {
+			t.Fatalf("streak was not reset on answer: %v", disconnected)
+		}
+		rt.assertBanned(t)
+	})
+}
+
+// TestDetectBadScriptPeersReorg checks that a reorg removing the disputed
+// block during proof fetching drops both detectBadScriptPeers and
+// scriptFilterHeaderOfPeers with errScriptDisputeReorg and bans no peer.
+func TestDetectBadScriptPeersReorg(t *testing.T) {
+	run := func(t *testing.T, headerMode bool) {
+		rt := setupScriptRepairTest(t)
+		c := rt.chain
+		honest := rt.addPeer(t, repairPeer1, c.honest())
+		spentIdx := -1
+		for i, leaf := range c.leaves {
+			if leaf.Kind == builder.ScriptLeafSpent ||
+				leaf.Kind == builder.ScriptLeafSpentCategory {
+				spentIdx = i
+				break
+			}
+		}
+		if spentIdx < 0 {
+			t.Fatal("dispute chain has no spent-output leaf")
+		}
+		rt.addPeer(t, repairPeer2, c.liar(true, func(l []builder.ScriptLeaf) []builder.ScriptLeaf {
+			return slices.Delete(l, spentIdx, spentIdx+1)
+		}))
+		rolledBack := false
+		rt.peers.onProof = func(string, uint32) {
+			if rolledBack {
+				return
+			}
+			rolledBack = true
+			// Roll back past both the disputed block and the funding block.
+			for rt.tip >= 5 {
+				if _, err := rt.bm.server.BlockHeaders.RollbackLastBlock(); err != nil {
+					t.Fatalf("rollback at %d: %v", rt.tip, err)
+				}
+				rt.tip--
+			}
+		}
+		if headerMode {
+			prev := honest.chain.headers[c.block.height-1]
+			claims := make(map[string]chainhash.Hash, len(rt.peers.peers))
+			for addr, p := range rt.peers.peers {
+				claims[addr] = p.chain.headers[c.block.height]
+			}
+			_, err := rt.bm.scriptFilterHeaderOfPeers(&c.block.header, c.block.height, prev, claims)
+			if !errors.Is(err, errScriptDisputeReorg) {
+				t.Fatalf("scriptFilterHeaderOfPeers: got %v, want errScriptDisputeReorg", err)
+			}
+		} else {
+			_, err := rt.bm.detectBadScriptPeers(&c.block.header, c.block.height, rt.claims())
+			if !errors.Is(err, errScriptDisputeReorg) {
+				t.Fatalf("detectBadScriptPeers: got %v, want errScriptDisputeReorg", err)
+			}
+		}
+		if !rolledBack {
+			t.Fatal("rollback hook never fired")
+		}
+		rt.assertBanned(t)
+	}
+	t.Run("detectBadScriptPeers", func(t *testing.T) { run(t, false) })
+	t.Run("scriptFilterHeaderOfPeers", func(t *testing.T) { run(t, true) })
 }

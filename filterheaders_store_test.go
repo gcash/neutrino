@@ -141,6 +141,155 @@ func TestRollBackOtherFilterHeaders(t *testing.T) {
 	}
 }
 
+// TestRollBackRemovesBrokenOtherFilterHeaders checks that when the filter
+// headers of the type a service does not sync cannot be opened or fail to roll
+// back during a reorg, their flat file is removed, the rollback still finishes
+// for the active store and block headers, and the inactive store can reopen
+// from genesis.
+func TestRollBackRemovesBrokenOtherFilterHeaders(t *testing.T) {
+	newService := func(t *testing.T, dir string, db walletdb.DB,
+		params *chaincfg.Params, blocks headerfs.BlockHeaderStore,
+		regular *headerfs.FilterHeaderStore) *ChainService {
+
+		t.Helper()
+		cs := &ChainService{
+			chainParams:      *params,
+			BlockHeaders:     blocks,
+			RegFilterHeaders: regular,
+			filterHeaders:    regular,
+			filterType:       wire.GCSFilterRegular,
+			dataDir:          dir,
+			db:               db,
+		}
+		bm, err := newBlockManager(cs, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cs.blockManager = bm
+		done := make(chan struct{})
+		t.Cleanup(func() { close(done) })
+		go func() {
+			for {
+				select {
+				case <-bm.Notifications():
+				case <-done:
+					return
+				}
+			}
+		}()
+		return cs
+	}
+
+	t.Run("cannot open inactive store", func(t *testing.T) {
+		dir, db := headerStoresDir(t)
+		params := chaincfg.SimNetParams
+		blocks, err := headerfs.NewBlockHeaderStore(dir, db, &params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		regular, err := headerfs.NewFilterHeaderStore(dir, db, headerfs.RegularFilter, &params, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		script, err := headerfs.NewFilterHeaderStore(dir, db, headerfs.ScriptFilter, &params, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeTestChain(t, blocks, 10, map[*headerfs.FilterHeaderStore]uint32{regular: 10, script: 10})
+		if err := script.Close(); err != nil {
+			t.Fatal(err)
+		}
+		// Roll back block headers and regular headers without touching
+		// the inactive script header store so its tip leaves the index
+		// before rollBackToHeight runs.
+		for h := uint32(10); h > 8; h-- {
+			hdr, err := blocks.FetchHeaderByHeight(h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := regular.RollbackLastBlock(&hdr.PrevBlock); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := blocks.RollbackLastBlock(); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		cs := newService(t, dir, db, &params, blocks, regular)
+		if _, err := cs.rollBackToHeight(5); err != nil {
+			t.Fatalf("rollBackToHeight failed: %v", err)
+		}
+		if _, height, err := blocks.ChainTip(); err != nil || height != 5 {
+			t.Fatalf("block tip height=%d err=%v, want 5", height, err)
+		}
+		if _, height, err := regular.ChainTip(); err != nil || height != 5 {
+			t.Fatalf("regular filter tip height=%d err=%v, want 5", height, err)
+		}
+		exists, err := headerfs.FilterHeaderStoreExists(dir, headerfs.ScriptFilter)
+		if err != nil || exists {
+			t.Fatalf("script filter headers still exist=%v err=%v", exists, err)
+		}
+		script, err = headerfs.NewFilterHeaderStore(dir, db, headerfs.ScriptFilter, &params, nil)
+		if err != nil {
+			t.Fatalf("reopening script filter headers failed: %v", err)
+		}
+		defer func() { _ = script.Close() }()
+		if _, height, err := script.ChainTip(); err != nil || height != 0 {
+			t.Fatalf("reopened script filter tip height=%d err=%v, want 0", height, err)
+		}
+	})
+
+	t.Run("inactive store rollback fails", func(t *testing.T) {
+		dir, db := headerStoresDir(t)
+		params := chaincfg.SimNetParams
+		blocks, err := headerfs.NewBlockHeaderStore(dir, db, &params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		regular, err := headerfs.NewFilterHeaderStore(dir, db, headerfs.RegularFilter, &params, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		script, err := headerfs.NewFilterHeaderStore(dir, db, headerfs.ScriptFilter, &params, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeTestChain(t, blocks, 10, map[*headerfs.FilterHeaderStore]uint32{regular: 10, script: 8})
+		if err := script.Close(); err != nil {
+			t.Fatal(err)
+		}
+		// Truncate script_filter_headers.bin to genesis so the store
+		// still opens at its index tip (height 8) while
+		// RollbackLastBlock fails trying to read height 7.
+		if err := os.Truncate(filepath.Join(dir, "script_filter_headers.bin"), 32); err != nil {
+			t.Fatal(err)
+		}
+
+		cs := newService(t, dir, db, &params, blocks, regular)
+		if _, err := cs.rollBackToHeight(5); err != nil {
+			t.Fatalf("rollBackToHeight failed: %v", err)
+		}
+		if _, height, err := blocks.ChainTip(); err != nil || height != 5 {
+			t.Fatalf("block tip height=%d err=%v, want 5", height, err)
+		}
+		if _, height, err := regular.ChainTip(); err != nil || height != 5 {
+			t.Fatalf("regular filter tip height=%d err=%v, want 5", height, err)
+		}
+		exists, err := headerfs.FilterHeaderStoreExists(dir, headerfs.ScriptFilter)
+		if err != nil || exists {
+			t.Fatalf("script filter headers still exist=%v err=%v", exists, err)
+		}
+		script, err = headerfs.NewFilterHeaderStore(dir, db, headerfs.ScriptFilter, &params, nil)
+		if err != nil {
+			t.Fatalf("reopening script filter headers failed: %v", err)
+		}
+		defer func() { _ = script.Close() }()
+		if _, height, err := script.ChainTip(); err != nil || height != 0 {
+			t.Fatalf("reopened script filter tip height=%d err=%v, want 0", height, err)
+		}
+	})
+}
+
 // openFiles returns how many files the process has open, or -1 where that
 // can't be told.
 func openFiles() int {
