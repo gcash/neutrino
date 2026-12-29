@@ -1127,11 +1127,14 @@ func (s *ChainService) rollBackToHeight(height uint32) (*waddrmgr.BlockStamp, er
 	// The headers of the filter type we don't sync share the index of the
 	// blocks, whose entries for the blocks rolled back are deleted, so
 	// their tip is rolled back too, or their store couldn't be opened
-	// again.
-	other, otherHeight := s.otherFilterHeaders()
-	if other != nil {
-		defer func() { _ = other.Close() }()
-	}
+	// again. If they can't be opened or rolled back, their file is removed
+	// so the next start syncs them anew.
+	other, otherType, otherHeight := s.otherFilterHeaders()
+	defer func() {
+		if other != nil {
+			_ = other.Close()
+		}
+	}()
 
 	for uint32(bs.Height) > height {
 		header, headerHeight, err := s.BlockHeaders.FetchHeader(&bs.Hash)
@@ -1144,9 +1147,21 @@ func (s *ChainService) rollBackToHeight(height uint32) (*waddrmgr.BlockStamp, er
 		if other != nil && uint32(bs.Height) <= otherHeight {
 			otherTip, err := other.RollbackLastBlock(newTip)
 			if err != nil {
-				return nil, err
+				log.Warnf("Unable to roll back the filter "+
+					"headers of the type we don't sync, "+
+					"removing them: %v", err)
+				_ = other.Close()
+				other = nil
+				if rmErr := headerfs.RemoveFilterHeaderStore(
+					s.dataDir, otherType,
+				); rmErr != nil {
+					log.Warnf("Unable to remove the "+
+						"filter headers of the type "+
+						"we don't sync: %v", rmErr)
+				}
+			} else {
+				otherHeight = uint32(otherTip.Height)
 			}
-			otherHeight = uint32(otherTip.Height)
 		}
 
 		// Only roll back filter headers if they've caught up this far.
@@ -1716,32 +1731,48 @@ func (s *ChainService) UpdatePeerHeights(latestBlkHash *chainhash.Hash,
 // otherFilterHeaders opens the store of the filter headers of the type we
 // don't sync, when one was made in our data directory, and returns it with
 // its tip's height, or nil when there is none or it can't be opened.
-func (s *ChainService) otherFilterHeaders() (*headerfs.FilterHeaderStore, uint32) {
-	if s.db == nil {
-		return nil, 0
-	}
+func (s *ChainService) otherFilterHeaders() (*headerfs.FilterHeaderStore,
+	headerfs.HeaderType, uint32) {
+
 	otherType := headerfs.ScriptFilter
 	if s.filterType == wire.GCSFilterScripts {
 		otherType = headerfs.RegularFilter
 	}
+	if s.db == nil {
+		return nil, otherType, 0
+	}
 	exists, err := headerfs.FilterHeaderStoreExists(s.dataDir, otherType)
 	if err != nil || !exists {
-		return nil, 0
+		return nil, otherType, 0
 	}
 	store, err := headerfs.NewFilterHeaderStore(
 		s.dataDir, s.db, otherType, &s.chainParams, nil,
 	)
 	if err != nil {
 		log.Warnf("Unable to open the filter headers of the type we "+
-			"don't sync to roll them back: %v", err)
-		return nil, 0
+			"don't sync to roll them back, removing them: %v", err)
+		if rmErr := headerfs.RemoveFilterHeaderStore(
+			s.dataDir, otherType,
+		); rmErr != nil {
+			log.Warnf("Unable to remove the filter headers of "+
+				"the type we don't sync: %v", rmErr)
+		}
+		return nil, otherType, 0
 	}
 	_, height, err := store.ChainTip()
 	if err != nil {
+		log.Warnf("Unable to read the tip of the filter headers of "+
+			"the type we don't sync, removing them: %v", err)
 		_ = store.Close()
-		return nil, 0
+		if rmErr := headerfs.RemoveFilterHeaderStore(
+			s.dataDir, otherType,
+		); rmErr != nil {
+			log.Warnf("Unable to remove the filter headers of "+
+				"the type we don't sync: %v", rmErr)
+		}
+		return nil, otherType, 0
 	}
-	return store, height
+	return store, otherType, height
 }
 
 // ChainParams returns a copy of the ChainService's chaincfg.Params.

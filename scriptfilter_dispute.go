@@ -405,6 +405,13 @@ func settleScriptTrees(a, b *scriptTree, header *wire.BlockHeader, height uint32
 	if isTrueScriptLeaf(proof, header, height, headers, smallTxUntil) {
 		return scriptVerdict{bad: other.peer, wrongTree: true}, nil
 	}
+	// If the disputed block left our chain while we waited for proofs,
+	// a spent output's funding block may also be gone, which makes a true
+	// leaf look false. Drop the dispute without blaming either peer.
+	blockHash := header.BlockHash()
+	if _, gotHeight, ok := headers(&blockHash); !ok || gotHeight != height {
+		return scriptVerdict{}, errScriptDisputeReorg
+	}
 	return scriptVerdict{bad: holder.peer, wrongTree: true}, nil
 }
 
@@ -414,11 +421,12 @@ func settleScriptTrees(a, b *scriptTree, header *wire.BlockHeader, height uint32
 // One peer that serves the true filter and proves its leaves is enough for
 // every other root to be found wrong.  smallTxUntil is the last height at
 // which a block may hold a transaction of 64 bytes.  It also returns the
-// peers that couldn't be told apart from another, as they didn't answer, and
-// an error only when we are shutting down.
+// peers that couldn't be told apart from another, the subset of those that
+// didn't answer, and an error when we are shutting down or when the disputed
+// block left our chain.
 func settleScriptFilterDispute(block chainhash.Hash, header *wire.BlockHeader,
 	height uint32, roots map[string]chainhash.Hash, fetch scriptProofSource,
-	headers scriptHeaderSource, smallTxUntil uint32) (bad, unsure []string, err error) {
+	headers scriptHeaderSource, smallTxUntil uint32) (bad, unsure, silent []string, err error) {
 
 	trees := make(map[string]*scriptTree, len(roots))
 	for peer, root := range roots {
@@ -440,12 +448,15 @@ func settleScriptFilterDispute(block chainhash.Hash, header *wire.BlockHeader,
 			}
 		}
 		if b == nil {
-			return bad, unsure, nil
+			return bad, unsure, silent, nil
 		}
 
 		verdict, err := settleScriptTrees(a, b, header, height, headers, smallTxUntil)
+		if errors.Is(err, errScriptDisputeReorg) {
+			return nil, nil, nil, err
+		}
 		if err != nil {
-			return bad, unsure, err
+			return bad, unsure, silent, err
 		}
 		switch {
 		case verdict.silent != "":
@@ -453,6 +464,7 @@ func settleScriptFilterDispute(block chainhash.Hash, header *wire.BlockHeader,
 			log.Warnf("Peer %v didn't answer for its script filter of "+
 				"block %v", verdict.silent, block)
 			unsure = append(unsure, verdict.silent)
+			silent = append(silent, verdict.silent)
 			delete(trees, verdict.silent)
 			continue
 
@@ -735,22 +747,26 @@ type servedScriptFilter struct {
 // another are at fault.  smallTxUntil is the last height at which a block
 // may hold a transaction of 64 bytes.
 //
-// It returns an error, with the peers found at fault so far, unless the peers
-// it doesn't find at fault all serve one filter: when a peer that serves
-// another didn't answer, when no peer gives the leaves, when the filter can't
-// be built from them, and when we are shutting down.
+// It returns an error, with the peers found at fault so far and the peers
+// whose silence kept the dispute from settling, unless the peers it doesn't
+// find at fault all serve one filter: when a peer that serves another didn't
+// answer, when no peer gives the leaves, when the filter can't be built from
+// them, when the disputed block left our chain, and when we are shutting down.
 func settleScriptFilters(block chainhash.Hash, header *wire.BlockHeader, height uint32,
 	served map[string]servedScriptFilter, proofs scriptProofSource,
-	ranges scriptRangeSource, headers scriptHeaderSource, smallTxUntil uint32) ([]string, error) {
+	ranges scriptRangeSource, headers scriptHeaderSource, smallTxUntil uint32) ([]string, []string, error) {
 
 	roots := make(map[string]chainhash.Hash, len(served))
 	for peer, f := range served {
 		roots[peer] = f.root
 	}
-	badPeers, unsure, err := settleScriptFilterDispute(block, header, height, roots,
+	badPeers, unsure, silentPeers, err := settleScriptFilterDispute(block, header, height, roots,
 		proofs, headers, smallTxUntil)
+	if errors.Is(err, errScriptDisputeReorg) {
+		return nil, nil, err
+	}
 	if err != nil {
-		return badPeers, err
+		return badPeers, silentPeers, err
 	}
 	left := make(map[string]servedScriptFilter, len(served))
 	for peer, f := range served {
@@ -779,7 +795,10 @@ func settleScriptFilters(block chainhash.Hash, header *wire.BlockHeader, height 
 		}
 	}
 	if !oneScriptFilter(served, underRoot) {
-		var want []byte
+		var (
+			want        []byte
+			rangeSilent []string
+		)
 		for _, from := range underRoot {
 			leaves, err := fetchScriptLeaves(from, block, root, ranges,
 				func(_ string, index uint32) (*wire.MsgCFProof, error) {
@@ -787,11 +806,12 @@ func settleScriptFilters(block chainhash.Hash, header *wire.BlockHeader, height 
 				})
 			switch {
 			case errors.Is(err, ErrShuttingDown):
-				return badPeers, err
+				return badPeers, silentPeers, err
 
 			case errors.Is(err, errNoAnswer):
 				log.Warnf("Peer %v didn't give the leaves of block %v",
 					from, block)
+				rangeSilent = append(rangeSilent, from)
 				continue
 
 			case err != nil:
@@ -803,17 +823,21 @@ func settleScriptFilters(block chainhash.Hash, header *wire.BlockHeader, height 
 
 			filter, err := scriptFilterOfLeaves(&block, leaves)
 			if err != nil {
-				return badPeers, fmt.Errorf("unable to build the script "+
+				return badPeers, silentPeers, fmt.Errorf("unable to build the script "+
 					"filter of block %v from its leaves: %w", block, err)
 			}
 			if want, err = filter.NBytes(); err != nil {
-				return badPeers, fmt.Errorf("unable to serialize the "+
+				return badPeers, silentPeers, fmt.Errorf("unable to serialize the "+
 					"script filter of block %v: %w", block, err)
 			}
 			break
 		}
 		if want == nil {
-			return badPeers, fmt.Errorf("%w: no peer that serves root %v "+
+			silentPeers = append(silentPeers, rangeSilent...)
+			silentPeers = slices.DeleteFunc(silentPeers, func(peer string) bool {
+				return slices.Contains(badPeers, peer)
+			})
+			return badPeers, silentPeers, fmt.Errorf("%w: no peer that serves root %v "+
 				"of block %v gave its leaves", errScriptDisputeUnsettled,
 				root, block)
 		}
@@ -838,6 +862,11 @@ func settleScriptFilters(block chainhash.Hash, header *wire.BlockHeader, height 
 		})
 	}
 
+	silentPeers = slices.DeleteFunc(silentPeers, func(peer string) bool {
+		_, ok := left[peer]
+		return ok || slices.Contains(badPeers, peer)
+	})
+
 	// A peer that didn't answer and serves another filter than the peers
 	// left may be the one that's right.
 	for _, peer := range unsure {
@@ -845,12 +874,12 @@ func settleScriptFilters(block chainhash.Hash, header *wire.BlockHeader, height 
 			continue
 		}
 		if len(left) == 0 || !oneScriptFilter(served, []string{peer, anyPeer(left)}) {
-			return badPeers, fmt.Errorf("%w: peer %v serves another filter "+
+			return badPeers, silentPeers, fmt.Errorf("%w: peer %v serves another filter "+
 				"for block %v and didn't answer", errScriptDisputeUnsettled,
 				peer, block)
 		}
 	}
-	return badPeers, nil
+	return badPeers, silentPeers, nil
 }
 
 // anyPeer returns one of the peers of a map.

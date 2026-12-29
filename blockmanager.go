@@ -234,6 +234,19 @@ type blockManager struct {
 	// trees from peers.
 	scriptTrees scriptTreeSource
 
+	// scriptDisputeSilentMtx guards scriptDisputeSilent, which tracks
+	// synced peers that stay silent across consecutive unsettled script
+	// filter disputes.
+	scriptDisputeSilentMtx sync.Mutex
+	scriptDisputeSilent    map[string]scriptSilentPeer
+
+	// scriptPeerSynced reports whether addr is connected and synced to
+	// height, returning an identifier for that connection instance.
+	scriptPeerSynced func(addr string, height uint32) (connected, synced bool, peerID any)
+
+	// disconnectScriptPeer disconnects addr without banning it.
+	disconnectScriptPeer func(addr string)
+
 	// peerChan is a channel for messages that come from peers
 	peerChan chan interface{}
 
@@ -319,6 +332,19 @@ func newBlockManager(s *ChainService,
 		requestedTxns:       make(map[chainhash.Hash]*txRequest),
 		firstPeerSignal:     firstPeerSignal,
 		filterRollbackSubs:  make(map[uint64]chan uint32),
+		scriptDisputeSilent: make(map[string]scriptSilentPeer),
+		scriptPeerSynced: func(addr string, height uint32) (bool, bool, any) {
+			sp := s.PeerByAddr(addr)
+			if sp == nil || !sp.Connected() {
+				return false, false, nil
+			}
+			return true, sp.LastBlock() >= int32(height), sp
+		},
+		disconnectScriptPeer: func(addr string) {
+			if sp := s.PeerByAddr(addr); sp != nil {
+				sp.Disconnect()
+			}
+		},
 	}
 
 	// Next we'll create the two signals that goroutines will use to wait
