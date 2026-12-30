@@ -293,8 +293,8 @@ var errScriptDisputeUnsettled = errors.New("script filter dispute not settled")
 // while settling a script filter dispute, so no peer is blamed.
 var errScriptDisputeReorg = errors.New("disputed block left our chain")
 
-// scriptDisputeSilentTries is how many unsettled disputes in a row a synced
-// peer may stay silent for before it is disconnected without a ban.
+// scriptDisputeSilentTries is how many unsettled disputes in a row a peer may
+// stay silent for before it is disconnected without a ban.
 const scriptDisputeSilentTries = 3
 
 // scriptSilentPeer records how many consecutive unsettled disputes a specific
@@ -327,22 +327,21 @@ func mergeUniquePeers(first, second, exclude []string) []string {
 }
 
 // recordSilentScriptPeers updates consecutive silence streaks for peers in a
-// script filter dispute and disconnects (without banning) synced peers that
-// stay silent for scriptDisputeSilentTries unsettled disputes in a row.
+// script filter dispute and disconnects (without banning) peers that stay
+// silent for scriptDisputeSilentTries unsettled disputes in a row.
 func (b *blockManager) recordSilentScriptPeers(height uint32, blockHash chainhash.Hash,
 	claims map[string]chainhash.Hash, badPeers, silentPeers []string, unsettled bool) {
 
 	type peerState struct {
 		connected bool
-		synced    bool
 		id        any
 	}
 	// Check peer state before taking scriptDisputeSilentMtx.
 	states := make(map[string]peerState, len(silentPeers))
 	if unsettled {
 		for _, peer := range silentPeers {
-			connected, synced, id := b.scriptPeerSynced(peer, height)
-			states[peer] = peerState{connected: connected, synced: synced, id: id}
+			connected, id := b.scriptPeerConn(peer)
+			states[peer] = peerState{connected: connected, id: id}
 		}
 	}
 
@@ -358,9 +357,6 @@ func (b *blockManager) recordSilentScriptPeers(height uint32, blockHash chainhas
 			st := states[peer]
 			if !st.connected {
 				delete(b.scriptDisputeSilent, peer)
-				continue
-			}
-			if !st.synced {
 				continue
 			}
 			entry := b.scriptDisputeSilent[peer]
