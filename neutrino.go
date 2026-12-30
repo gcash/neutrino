@@ -24,6 +24,7 @@ import (
 	"github.com/gcash/bchd/txscript"
 	"github.com/gcash/bchd/wire"
 	"github.com/gcash/bchutil"
+	"github.com/gcash/bchutil/gcs/builder"
 	"github.com/gcash/bchwallet/waddrmgr"
 	"github.com/gcash/bchwallet/walletdb"
 	"github.com/gcash/neutrino/banman"
@@ -335,6 +336,11 @@ func (sp *ServerPeer) OnInv(p *peer.Peer, msg *wire.MsgInv) {
 	newInv := wire.NewMsgInvSizeHint(uint(len(msg.InvList)))
 	for _, invVect := range msg.InvList {
 		if invVect.Type == wire.InvTypeTx {
+			// A transaction announced to us shows that a mempool
+			// interval feed that serves filters would send some.
+			if m := sp.server.mempoolIntervals; m != nil {
+				m.announcedTx()
+			}
 			if sp.server.blocksOnly {
 				log.Tracef("Ignoring tx %s in inv from %v -- "+
 					"SPV mode", invVect.Hash, sp)
@@ -375,6 +381,165 @@ func (sp *ServerPeer) OnTx(_ *peer.Peer, msg *wire.MsgTx) {
 		return
 	}
 	sp.server.blockManager.QueueTx(bchutil.NewTx(msg), sp)
+}
+
+// deliverMempoolTx takes a transaction of a mempool interval we asked for.
+// An interval asked again after its answer was lost can bring a transaction
+// we already have, which is not reported again.
+func (s *ChainService) deliverMempoolTx(tx *bchutil.Tx) {
+	if s.mempool.HaveTransaction(tx.Hash()) {
+		return
+	}
+	s.mempool.AddTransaction(tx)
+}
+
+// OnMpFilter is invoked when a peer sends the script filter of one interval
+// of transactions it admitted to its mempool.  Only the feed peer is kept.
+// The feed's first filter shows that it serves them, and peers then needn't
+// announce transactions.  Pending intervals are then asked for while the ban
+// score allows.
+func (sp *ServerPeer) OnMpFilter(_ *peer.Peer, msg *wire.MsgMpFilter) {
+	s := sp.server
+	m := s.mempoolIntervals
+	if m == nil {
+		return
+	}
+	if err := m.onFilter(sp.ID(), msg); err != nil {
+		s.banMempoolInterval(sp, err)
+		return
+	}
+	if m.relayOff() != s.txRelayOff.Load() {
+		s.syncTxRelay(s.Peers())
+	}
+	s.askMempoolIntervals()
+}
+
+// OnMpTxs is invoked when a peer sends the transactions of an interval of its
+// mempool.  A message that is not what the peer announced bans and
+// disconnects the peer.  An interval fetched on a match that holds nothing
+// we watch adds to the peer's ban score.
+func (sp *ServerPeer) OnMpTxs(_ *peer.Peer, msg *wire.MsgMpTxs) {
+	s := sp.server
+	m := s.mempoolIntervals
+	if m == nil {
+		return
+	}
+	switch err := m.onTxs(sp.ID(), msg); {
+	case errors.Is(err, errMpTxsNoMatch):
+		sp.addBanScore(mpNoMatchBanScore, 0, err.Error())
+	case err != nil:
+		s.banMempoolInterval(sp, err)
+	}
+}
+
+// mempoolWatchEntries returns what the filter of a large mempool interval is
+// matched with: the keys of the scripts RequestMempoolFilter was given, and
+// of the addresses NotifyMempoolReceived was, whose payments reach the
+// callbacks.
+func (s *ChainService) mempoolWatchEntries() [][]byte {
+	return append(s.mempoolRequests.entryList(), s.mempool.watchedScriptKeys()...)
+}
+
+// mempoolTxIsOurs returns whether a transaction of a mempool interval holds
+// something we watch: an output whose script or token category we watch, an
+// input that spends from a watched address, or it is one we have already,
+// as our own spends are.
+func (s *ChainService) mempoolTxIsOurs(tx *bchutil.Tx) bool {
+	if s.mempool.HaveTransaction(tx.Hash()) || s.mempool.spendsWatched(tx) {
+		return true
+	}
+	watched := make(map[[32]byte]struct{})
+	for _, entry := range s.mempoolWatchEntries() {
+		if len(entry) == 32 {
+			watched[[32]byte(entry)] = struct{}{}
+		}
+	}
+	for _, txOut := range tx.MsgTx().TxOut {
+		if _, ok := watched[builder.ScriptKey(txOut.PkScript)]; ok {
+			return true
+		}
+		if !txOut.TokenData.IsEmpty() {
+			if _, ok := watched[builder.CategoryKey(txOut.TokenData.CategoryID)]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// banMempoolInterval bans and disconnects a feed that sent a mempool interval
+// that is not what it announced.  A disconnect alone would let the peer come
+// back and send it again, and a made-up count on a large interval is how a
+// peer would probe which interval matched.
+func (s *ChainService) banMempoolInterval(sp *ServerPeer, err error) {
+	log.Warnf("Banning peer %v: %v", sp, err)
+	banErr := s.BanPeer(sp.Addr(), banman.InvalidMempoolInterval)
+	if banErr != nil {
+		log.Errorf("Unable to ban peer %v: %v", sp, banErr)
+	}
+	sp.Disconnect()
+}
+
+// askMempoolIntervals sends the feed a getmptxs for each pending run the ban
+// score allows.  It does nothing when the feed is gone.  The check that the
+// score has room and the add that counts the request are one step.
+func (s *ChainService) askMempoolIntervals() {
+	m := s.mempoolIntervals
+	if m == nil {
+		return
+	}
+	sp := s.mempoolFeed.Load()
+	if id, ok := m.feed(); !ok || sp == nil || sp.ID() != id {
+		return
+	}
+	for {
+		get := m.next(func() bool {
+			return sp.mempoolScore.tryTake(mpTxsBanScore, mpTxsBanScore,
+				maxMempoolBanScore)
+		})
+		if get == nil {
+			return
+		}
+		s.sendMessage(sp, get)
+	}
+}
+
+// rotateMempoolFeed replaces the feed when mempoolIntervals says it is time:
+// one that sent no filter while transactions were announced to us, one kept
+// its time, or none.
+func (s *ChainService) rotateMempoolFeed() {
+	m := s.mempoolIntervals
+	if m == nil || !m.rotateDue() {
+		return
+	}
+	var peers []*ServerPeer
+	for _, sp := range s.Peers() {
+		if sp.Connected() {
+			peers = append(peers, sp)
+		}
+	}
+	if id, changed := m.rotate(peerIDs(peers)); changed {
+		s.useMempoolFeed(id, peers)
+	}
+}
+
+// serveMempoolIntervals replaces the feed when it is time and asks the feed
+// for pending intervals once a second until the service stops.  A match the
+// score could not take when its filter arrived is fetched once the score has
+// decayed, even if no later interval comes.
+func (s *ChainService) serveMempoolIntervals() {
+	defer s.wg.Done()
+	ticker := time.NewTicker(mpIntervalTick)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			s.rotateMempoolFeed()
+			s.askMempoolIntervals()
+		case <-s.quit:
+			return
+		}
+	}
 }
 
 // OnHeaders is invoked when a peer receives a headers bitcoin
@@ -593,6 +758,16 @@ type Config struct {
 	// that don't serve the type are disconnected.
 	FilterType wire.FilterType
 
+	// MempoolFetchFloor is how many transactions an interval of mempool
+	// transactions must hold before its filter is consulted.  An interval
+	// with fewer transactions than this is always downloaded, as a wallet
+	// on regular filters downloads every transaction.  One with this many
+	// or more is downloaded only when its filter matches something the
+	// wallet watches, which tells the peer that one of that many
+	// transactions is of interest.  A larger value gives more privacy and
+	// more data.  Zero means the default.
+	MempoolFetchFloor uint32
+
 	// BroadcastTimeout is the amount of time we'll wait before giving up on
 	// a transaction broadcast attempt. Broadcasting transactions consists
 	// of three steps:
@@ -700,6 +875,22 @@ type ChainService struct {
 	// mempoolRequests asks our peers for the transactions in their
 	// mempools that RequestMempoolFilter asks for.
 	mempoolRequests *mempoolRequester
+
+	// mempoolIntervals learns of unconfirmed transactions from the script
+	// filters one feed peer sends for each short interval of its mempool,
+	// when we sync script filters.  It is nil for a service that syncs
+	// regular filters, which hears of them from the filter of the whole
+	// mempool and from announcements, and nil in blocks only mode.
+	mempoolIntervals *mempoolIntervals
+
+	// mempoolFeed is the feed peer of mempoolIntervals, or nil, and
+	// txRelayOff whether we told our peers not to announce transactions,
+	// which we do once the feed has sent a filter.
+	mempoolFeed atomic.Pointer[ServerPeer]
+	txRelayOff  atomic.Bool
+
+	// sendMessage queues a message for a peer.
+	sendMessage func(sp *ServerPeer, msg wire.Message)
 
 	proxy string
 
@@ -900,6 +1091,17 @@ func NewChainService(cfg Config) (*ChainService, error) {
 	s.mempoolRequests = newMempoolRequester(s.Peers, func() bool {
 		return s.blockManager.BlockHeadersSynced()
 	}, s.quit)
+	s.mempoolRequests.filterType = s.filterType
+	s.sendMessage = func(sp *ServerPeer, msg wire.Message) {
+		sp.QueueMessage(msg, nil)
+	}
+	// Interval filters take the place of transaction announcements once a
+	// feed sends them.  A service that only wants blocks asks for neither.
+	if s.filterType == wire.GCSFilterScripts && !s.blocksOnly {
+		s.mempoolIntervals = newMempoolIntervals(cfg.MempoolFetchFloor,
+			s.mempoolWatchEntries, s.deliverMempoolTx, time.Now)
+		s.mempoolIntervals.ours = s.mempoolTxIsOurs
+	}
 
 	s.utxoScanner = NewUtxoScanner(&UtxoScannerConfig{
 		BestSnapshot: s.BestBlock,
@@ -1080,6 +1282,25 @@ func (s *ChainService) RequestMempoolFilter(addrs []bchutil.Address,
 	outPoints []wire.OutPoint) {
 
 	if s.blocksOnly {
+		return
+	}
+
+	// A script filter holds the script of each output a transaction
+	// spends, not the outpoint, and a wallet's outpoints pay its own
+	// addresses, which are watched already.
+	if s.filterType == wire.GCSFilterScripts {
+		entries := make([][]byte, 0, len(addrs))
+		for _, addr := range addrs {
+			script, err := txscript.PayToAddrScript(addr)
+			if err != nil {
+				log.Errorf("Unable to watch %v in the mempool: %v", addr,
+					err)
+				continue
+			}
+			key := builder.ScriptKey(script)
+			entries = append(entries, key[:])
+		}
+		s.mempoolRequests.request(entries)
 		return
 	}
 
@@ -1417,6 +1638,11 @@ func (s *ChainService) handleAddPeerMsg(state *peerState, sp *ServerPeer) bool {
 		go s.probeScriptFilters(sp)
 	}
 
+	// Only the feed is asked for interval filters.  The first peer we have
+	// becomes the feed.  Another peer is not asked, so it never sees which
+	// intervals we download.
+	s.offerMempoolFeed(sp)
+
 	// Update the address manager and request known addresses from the
 	// remote peer for outbound connections. This is skipped when running on
 	// a development network since it is only intended to connect to
@@ -1458,6 +1684,7 @@ func (s *ChainService) handleDonePeerMsg(state *peerState, sp *ServerPeer) {
 		}
 		delete(list, sp.ID())
 		log.Debugf("Removed peer %s", sp)
+		s.doneMempoolFeed(state, sp)
 		return
 	}
 
@@ -1473,7 +1700,111 @@ func (s *ChainService) handleDonePeerMsg(state *peerState, sp *ServerPeer) {
 	}
 
 	// If we get here it means that either we didn't know about the peer
-	// or we purposefully deleted it.
+	// or we purposefully deleted it.  A peer removed by a disconnect
+	// request never reaches the delete above.  If it was the feed, its
+	// intervals still go.
+	s.doneMempoolFeed(state, sp)
+}
+
+// doneMempoolFeed drops the feed's intervals when sp was the feed, asks
+// another connected peer to send interval filters, and asks again for the
+// filter of the whole mempool so transactions admitted during the change are
+// found.  The peer set is the one handleDonePeerMsg already holds.  Asking
+// Peers for it would wait on this same goroutine, which is the one that
+// answers that query.
+func (s *ChainService) doneMempoolFeed(state *peerState, sp *ServerPeer) {
+	m := s.mempoolIntervals
+	if m == nil || sp == nil {
+		return
+	}
+	var peers []*ServerPeer
+	state.forAllPeers(func(p *ServerPeer) {
+		if p != sp && p.Connected() {
+			peers = append(peers, p)
+		}
+	})
+	next, gone := m.feedGone(sp.ID(), peerIDs(peers))
+	if !gone {
+		return
+	}
+	if next == noFeed {
+		log.Debugf("Peer %s was the mempool interval feed, and no peer is left", sp)
+	}
+	s.useMempoolFeed(next, peers)
+}
+
+// offerMempoolFeed takes a new peer as the feed when there is none, and tells
+// it not to announce transactions once a feed has sent filters.
+func (s *ChainService) offerMempoolFeed(sp *ServerPeer) {
+	m := s.mempoolIntervals
+	if m == nil {
+		return
+	}
+	if m.offer(sp.ID()) {
+		s.mempoolFeed.Store(sp)
+		log.Debugf("Peer %s is the mempool interval feed", sp)
+		s.sendMessage(sp, wire.NewMsgSendMpFilter(wire.GCSFilterScripts))
+	}
+	if s.txRelayOff.Load() {
+		s.sendMessage(sp, wire.NewMsgFeeFilter(bchutil.MaxSatoshi))
+	}
+}
+
+// useMempoolFeed makes the peer with the given id among peers the feed, or no
+// peer for noFeed, after mempoolIntervals took it: asks it to send interval
+// filters, has peers announce transactions again until it has sent one, and
+// asks again for the filter of the whole mempool so transactions admitted
+// during the change are found.
+func (s *ChainService) useMempoolFeed(id int32, peers []*ServerPeer) {
+	var feed *ServerPeer
+	for _, sp := range peers {
+		if sp.ID() == id {
+			feed = sp
+		}
+	}
+	s.mempoolFeed.Store(feed)
+	if feed != nil {
+		log.Debugf("Peer %s is the mempool interval feed", feed)
+		s.sendMessage(feed, wire.NewMsgSendMpFilter(wire.GCSFilterScripts))
+	}
+	s.syncTxRelay(peers)
+	if s.mempoolRequests != nil {
+		s.mempoolRequests.want()
+	}
+}
+
+// syncTxRelay tells peers to announce transactions to us, or not to, when that
+// changed: they needn't once the feed has sent the filter of an interval,
+// which shows that it serves them.  Until then they do, as on regular filters,
+// so that a feed that doesn't serve them leaves us hearing of payments all
+// the same.  The relay flag of the version message can't change once sent,
+// so a fee filter above any fee turns announcements off, and one of zero on.
+func (s *ChainService) syncTxRelay(peers []*ServerPeer) {
+	off := s.mempoolIntervals.relayOff()
+	if s.txRelayOff.Swap(off) == off {
+		return
+	}
+	fee := int64(0)
+	if off {
+		fee = bchutil.MaxSatoshi
+		log.Infof("The mempool interval feed sends filters; peers needn't " +
+			"announce transactions")
+	} else {
+		log.Infof("The mempool interval feed hasn't sent filters yet; peers " +
+			"announce transactions")
+	}
+	for _, sp := range peers {
+		s.sendMessage(sp, wire.NewMsgFeeFilter(fee))
+	}
+}
+
+// peerIDs returns the ids of peers.
+func peerIDs(peers []*ServerPeer) []int32 {
+	ids := make([]int32, len(peers))
+	for i, sp := range peers {
+		ids[i] = sp.ID()
+	}
+	return ids
 }
 
 // disconnectPeer attempts to drop the connection of a tageted peer in the
@@ -1526,6 +1857,8 @@ func newPeerConfig(sp *ServerPeer) *peer.Config {
 			OnRead:      sp.OnRead,
 			OnWrite:     sp.OnWrite,
 			OnTx:        sp.OnTx,
+			OnMpFilter:  sp.OnMpFilter,
+			OnMpTxs:     sp.OnMpTxs,
 			OnNotFound:  sp.OnNotFound,
 		},
 		NewestBlock:      sp.newestBlock,
@@ -1535,8 +1868,11 @@ func newPeerConfig(sp *ServerPeer) *peer.Config {
 		ChainParams:      &sp.server.chainParams,
 		Services:         sp.server.services,
 		ProtocolVersion:  wire.FeeFilterVersion,
-		DisableRelayTx:   sp.server.blocksOnly,
-		Proxy:            sp.server.proxy,
+		// On script filters peers announce transactions too, until a
+		// feed has sent the filter of an interval; then a fee filter
+		// turns that off.
+		DisableRelayTx: sp.server.blocksOnly,
+		Proxy:          sp.server.proxy,
 	}
 }
 
@@ -1813,6 +2149,13 @@ func (s *ChainService) Start() error {
 		defer s.wg.Done()
 		s.mempoolRequests.run()
 	}()
+
+	// Regular filters and blocks only mode have no interval feed, so they
+	// grow no goroutine here.
+	if s.mempoolIntervals != nil {
+		s.wg.Add(1)
+		go s.serveMempoolIntervals()
+	}
 
 	return nil
 }
