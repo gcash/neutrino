@@ -21,6 +21,11 @@ type Mempool struct {
 	callbacks     []func(tx *bchutil.Tx, block *btcjson.BlockDetails)
 	watchedAddrs  []bchutil.Address
 
+	// callbackMtx has the callbacks run one transaction at a time.  They
+	// run without mtx held, as one may broadcast a transaction or watch an
+	// address, and the peers' goroutines wait for mtx.
+	callbackMtx sync.Mutex
+
 	// watchedScripts holds the output scripts that pay the watched
 	// addresses, to tell the inputs that spend such outputs, and
 	// watchedKeys their keys, which script filters hold.
@@ -56,6 +61,21 @@ func (mp *Mempool) HaveTransaction(hash *chainhash.Hash) bool {
 // AddTransaction adds a new transaction to the mempool and calls back if it
 // pays a watched address or spends an output that pays one.
 func (mp *Mempool) AddTransaction(tx *bchutil.Tx) {
+	callbacks := mp.add(tx)
+	if len(callbacks) == 0 {
+		return
+	}
+	mp.callbackMtx.Lock()
+	defer mp.callbackMtx.Unlock()
+	for _, cb := range callbacks {
+		cb(tx, nil)
+	}
+}
+
+// add adds a new transaction to the mempool and returns the callbacks to call
+// for it: none unless it pays a watched address or spends an output that pays
+// one.
+func (mp *Mempool) add(tx *bchutil.Tx) []func(*bchutil.Tx, *btcjson.BlockDetails) {
 	mp.mtx.Lock()
 	defer mp.mtx.Unlock()
 	mp.downloadedTxs[*tx.Hash()] = true
@@ -64,10 +84,9 @@ func (mp *Mempool) AddTransaction(tx *bchutil.Tx) {
 	WatchAddrs(mp.watchedAddrs...)(ro)
 	pays, err := ro.paysWatchedAddr(tx)
 	if (pays && err == nil) || mp.spendsWatchedAddr(tx) {
-		for _, cb := range mp.callbacks {
-			cb(tx, nil)
-		}
+		return slices.Clone(mp.callbacks)
 	}
+	return nil
 }
 
 // watchedScriptKeys returns the keys of the scripts of the watched addresses,
@@ -120,7 +139,8 @@ func spentScripts(last []byte) [][]byte {
 }
 
 // Clear will remove all transactions from the mempool. This
-// should be done whenever a new block is accepted.
+// should be done whenever a new block is accepted, and when a transaction
+// downloaded before we watched an address may concern it.
 func (mp *Mempool) Clear() {
 	mp.mtx.Lock()
 	defer mp.mtx.Unlock()

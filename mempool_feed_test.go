@@ -8,11 +8,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gcash/bchd/chaincfg/chainhash"
 	"github.com/gcash/bchd/peer"
 	"github.com/gcash/bchd/wire"
 	"github.com/gcash/bchutil"
+	"github.com/gcash/bchutil/gcs"
 	"github.com/gcash/bchutil/gcs/builder"
 	"github.com/gcash/neutrino/banman"
+	"github.com/gcash/neutrino/pushtx"
 )
 
 // feedClock is a clock the feed tests move by hand.
@@ -74,7 +77,7 @@ func TestMempoolFeedSilent(t *testing.T) {
 	if m.rotateDue() {
 		t.Fatal("a feed was replaced while nothing was announced")
 	}
-	m.announcedTx()
+	m.announcedTx(2)
 	clock.add(mpFeedProveWait - time.Second)
 	if m.rotateDue() {
 		t.Fatal("a feed was replaced before its time to prove itself")
@@ -83,7 +86,7 @@ func TestMempoolFeedSilent(t *testing.T) {
 	if id, changed := m.rotate([]int32{1, 2}); !changed || id != 2 {
 		t.Fatalf("rotated to %d, %v; want 2", id, changed)
 	}
-	m.announcedTx()
+	m.announcedTx(2)
 	clock.add(mpFeedProveWait)
 	if id, changed := m.rotate([]int32{1, 2}); !changed || id != noFeed {
 		t.Fatalf("rotated to %d, %v; want no feed, as both were silent", id, changed)
@@ -235,15 +238,16 @@ func TestMempoolIntervalNoMatch(t *testing.T) {
 	}{
 		{"a match that holds ours", 12, true, false, nil},
 		{"a match that holds nothing of ours", 12, false, false, errMpTxsNoMatch},
-		{"a match sent as IDs only", 12, true, true, errMpTxsNoMatch},
+		{"IDs of nothing of ours", 12, false, true, errMpTxsNoMatch},
+		{"one of ours sent as its ID", 12, true, true, nil},
 		{"a small interval", 3, false, false, nil},
 	} {
 		m := newMempoolIntervals(10, func() [][]byte { return [][]byte{key[:]} },
 			func(*bchutil.Tx) {}, intervalClock)
 		lookups := 0
-		m.ours = func() func(*bchutil.Tx) bool {
+		m.ours = func() func(wire.MpTx) bool {
 			lookups++
-			return func(*bchutil.Tx) bool { return test.ours }
+			return func(wire.MpTx) bool { return test.ours }
 		}
 		m.setFeed(1)
 		msg, reply := intervalOf(t, 1, test.n, watched, 1)
@@ -263,23 +267,38 @@ func TestMempoolIntervalNoMatch(t *testing.T) {
 	}
 }
 
-// feedRemote records what a remote peer of the feed tests is sent.
+// feedMempoolEntry is what the filter of a feedRemote's mempool holds.
+var feedMempoolEntry = []byte{0x54, 0x01}
+
+// feedRemote records what a remote peer of the feed tests is sent.  mempool
+// receives the fee filter in force when the peer is asked for its mempool.
 type feedRemote struct {
 	peer       *peer.Peer
 	sendFilter chan struct{}
 	feeFilter  chan int64
+	mempool    chan int64
 	getTxs     chan *wire.MsgGetMpTxs
 }
 
 // connectFeedPeer connects an outbound peer of s to a remote peer that
-// serves filters and records the sendmpfilter, feefilter and getmptxs
-// messages it gets.
+// serves filters, that of its mempool too, and records the sendmpfilter,
+// feefilter, mempool and getmptxs messages it gets.
 func connectFeedPeer(t *testing.T, s *ChainService) (*ServerPeer, *feedRemote) {
 	t.Helper()
 	remote := &feedRemote{
 		sendFilter: make(chan struct{}, 10),
 		feeFilter:  make(chan int64, 10),
+		mempool:    make(chan int64, 10),
 		getTxs:     make(chan *wire.MsgGetMpTxs, 10),
+	}
+	filter, err := gcs.BuildGCSFilter(builder.DefaultP, builder.DefaultM,
+		builder.DeriveKey(&chainhash.Hash{}), [][]byte{feedMempoolEntry})
+	if err != nil {
+		t.Fatal(err)
+	}
+	filterBytes, err := filter.NBytes()
+	if err != nil {
+		t.Fatal(err)
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -292,15 +311,27 @@ func connectFeedPeer(t *testing.T, s *ChainService) (*ServerPeer, *feedRemote) {
 		if err != nil {
 			return
 		}
+		// The peer handles its messages one by one, in order.
+		fee := int64(0)
 		p := peer.NewInboundPeer(&peer.Config{
-			ChainParams: &s.chainParams,
-			Services:    wire.SFNodeNetwork | wire.SFNodeCF,
+			ChainParams:      &s.chainParams,
+			Services:         wire.SFNodeNetwork | wire.SFNodeCF | wire.SFNodeBloom,
+			UserAgentName:    "/bchd",
+			UserAgentVersion: "0.22.5",
 			Listeners: peer.MessageListeners{
 				OnSendMpFilter: func(*peer.Peer, *wire.MsgSendMpFilter) {
 					remote.sendFilter <- struct{}{}
 				},
 				OnFeeFilter: func(_ *peer.Peer, msg *wire.MsgFeeFilter) {
-					remote.feeFilter <- msg.MinFee
+					fee = msg.MinFee
+					remote.feeFilter <- fee
+				},
+				OnGetCFMempool: func(p *peer.Peer, msg *wire.MsgGetCFMempool) {
+					p.QueueMessage(wire.NewMsgCFilter(msg.FilterType,
+						&chainhash.Hash{}, filterBytes), nil)
+				},
+				OnMemPool: func(*peer.Peer, *wire.MsgMemPool) {
+					remote.mempool <- fee
 				},
 				OnGetMpTxs: func(_ *peer.Peer, msg *wire.MsgGetMpTxs) {
 					remote.getTxs <- msg
@@ -367,11 +398,7 @@ func newFeedTestService(t *testing.T, clock *feedClock) (*ChainService, *recorde
 	s, bans := newPeerTestService(t)
 	s.filterType = wire.GCSFilterScripts
 	s.mempool = NewMempool()
-	s.mempoolRequests = newMempoolRequester(s.Peers, func() bool { return false }, s.quit)
-	s.mempoolIntervals = newMempoolIntervals(10, s.mempoolWatchEntries,
-		s.deliverMempoolTx, clock.get)
-	s.mempoolIntervals.ours = s.mempoolOurs
-	s.sendMessage = func(sp *ServerPeer, msg wire.Message) { sp.QueueMessage(msg, nil) }
+	s.watchMempools(10, func() bool { return false }, clock.get)
 	return s, bans
 }
 
@@ -481,7 +508,7 @@ func TestMempoolFeedSilentOverTheWire(t *testing.T) {
 	s.offerMempoolFeed(first)
 	s.offerMempoolFeed(second)
 	expect(t, firstRemote.sendFilter, "sendmpfilter to the first peer")
-	s.mempoolIntervals.announcedTx()
+	s.mempoolIntervals.announcedTx(2)
 	clock.add(mpFeedProveWait)
 	s.rotateMempoolFeed()
 	expect(t, secondRemote.sendFilter, "sendmpfilter to the second peer")
@@ -540,16 +567,21 @@ func TestMempoolWatchEntries(t *testing.T) {
 		t.Fatalf("entries %x, want the address's script key", entries)
 	}
 	ours := s.mempoolOurs()
-	if !ours(bchutil.NewTx(intervalTx(script, 1))) {
+	if !ours(mpTx(intervalTx(script, 1))) {
 		t.Error("a payment to a watched address isn't ours")
 	}
-	if ours(bchutil.NewTx(intervalTx([]byte{0x51}, 2))) {
+	if ours(mpTx(intervalTx([]byte{0x51}, 2))) {
 		t.Error("a payment to another script is ours")
 	}
 }
 
+// mpTx returns tx as an interval holds it.
+func mpTx(tx *wire.MsgTx) wire.MpTx {
+	return wire.MpTx{Tx: tx, TxID: tx.TxHash()}
+}
+
 // TestMempoolOurs checks that a transaction we have isn't ours for that, that
-// one we broadcast is, and that a spend from an address only given to
+// one we broadcast is, also when only its ID is left, and that a spend from an address only given to
 // RequestMempoolFilter is, as the filter holds the script it spends.
 func TestMempoolOurs(t *testing.T) {
 	s := &ChainService{mempool: NewMempool(), filterType: wire.GCSFilterScripts,
@@ -561,20 +593,29 @@ func TestMempoolOurs(t *testing.T) {
 	}
 	s.RequestMempoolFilter([]bchutil.Address{addr}, nil)
 
-	known := bchutil.NewTx(intervalTx([]byte{0x51}, 1))
-	s.deliverMempoolTx(known)
-	if !s.mempool.HaveTransaction(known.Hash()) || s.mempoolOurs()(known) {
+	known := mpTx(intervalTx([]byte{0x51}, 1))
+	mined := wire.MpTx{TxID: known.TxID}
+	s.deliverMempoolTx(bchutil.NewTx(known.Tx))
+	if !s.mempool.HaveTransaction(&known.TxID) || s.mempoolOurs()(known) ||
+		s.mempoolOurs()(mined) {
+
 		t.Error("a transaction we only have is ours")
 	}
 
-	s.broadcastTxs.Store(*known.Hash(), struct{}{})
-	if !s.mempoolOurs()(known) {
+	// A stopped broadcaster sends nothing, and the transaction is ours all
+	// the same.
+	s.broadcaster = pushtx.NewBroadcaster(&pushtx.Config{})
+	s.broadcaster.Stop()
+	if err := s.SendTransaction(known.Tx); err == nil {
+		t.Fatal("a stopped broadcaster took a transaction")
+	}
+	if !s.mempoolOurs()(known) || !s.mempoolOurs()(mined) {
 		t.Error("a transaction we broadcast isn't ours")
 	}
 
 	spend := intervalTx([]byte{0x51}, 2)
 	spend.TxIn[0].SignatureScript = append([]byte{byte(len(pubKey))}, pubKey...)
-	if !s.mempoolOurs()(bchutil.NewTx(spend)) {
+	if !s.mempoolOurs()(mpTx(spend)) {
 		t.Error("a spend from a watched address isn't ours")
 	}
 }
@@ -655,8 +696,8 @@ func TestMempoolIntervalTail(t *testing.T) {
 // TestMempoolIntervalUnanswered checks that a matched interval the feed never
 // sends counts against it, whichever way we stop asking: after mpTxsTries
 // requests, however many transactions it claims, when it announces a sequence
-// far ahead, or when it is replaced.  One asked for a moment before the feed is
-// replaced doesn't.
+// far ahead, or when it is replaced.  One asked for less than its wait before
+// the feed is replaced doesn't.
 func TestMempoolIntervalUnanswered(t *testing.T) {
 	watched := []byte{0x52, 0x47}
 	key := builder.ScriptKey(watched)
@@ -703,12 +744,23 @@ func TestMempoolIntervalUnanswered(t *testing.T) {
 	}
 	require(m, 1, "a feed replaced after a request it didn't answer")
 
-	m, clock = start(1)
-	clock.add(2 * mpFeedRotate)
-	if _, changed := m.rotate([]int32{1, 2}); !changed {
-		t.Fatal("the feed wasn't replaced")
+	// A feed that answers other requests slowly puts off when this one is
+	// finished, but it counts once its own wait is over.
+	for _, test := range []struct {
+		age  time.Duration
+		want uint32
+	}{{mpTxsWaitFor(1) - 1, 0}, {mpTxsWaitFor(1), 1}} {
+		m, clock := start(1)
+		clock.add(test.age)
+		m.lastTxs, m.rotateAt = clock.get(), clock.get()
+		if m.next(allowMempoolScore); m.intervals[1].tries != 0 {
+			t.Fatal("the request was finished")
+		}
+		if _, changed := m.rotate([]int32{1, 2}); !changed {
+			t.Fatal("the feed wasn't replaced")
+		}
+		require(m, test.want, "a feed replaced before its request was finished")
 	}
-	require(m, 0, "a feed replaced before its request was finished")
 }
 
 // TestMempoolIntervalWaitLimit checks that the wait stops growing with the
@@ -723,10 +775,10 @@ func TestMempoolIntervalWaitLimit(t *testing.T) {
 	}
 }
 
-// TestMempoolFeedQuiet checks that a feed that sent a filter and then nothing
-// for mpFeedQuietWait has to prove itself again, that the same filter again
-// doesn't count while an answer does, and that it is replaced once
-// transactions are announced and it stays silent.
+// TestMempoolFeedQuiet checks that a feed that sent a filter and then no other
+// for mpFeedQuietWait has to prove itself again, that neither an answer nor the
+// same filter again counts, and that it is replaced once transactions are
+// announced and it stays silent.
 func TestMempoolFeedQuiet(t *testing.T) {
 	clock := &feedClock{now: intervalClock()}
 	m := newMempoolIntervals(10, func() [][]byte { return nil },
@@ -744,11 +796,6 @@ func TestMempoolFeedQuiet(t *testing.T) {
 	if err := m.onTxs(1, reply); err != nil {
 		t.Fatal(err)
 	}
-	clock.add(mpFeedQuietWait - time.Second)
-	m.checkQuiet()
-	if !m.relayOff() {
-		t.Fatal("an answer didn't count as a sign of the feed")
-	}
 	mustOnFilter(t, m, 1, msg)
 	clock.add(time.Second)
 	m.checkQuiet()
@@ -761,10 +808,166 @@ func TestMempoolFeedQuiet(t *testing.T) {
 	if m.rotateDue() {
 		t.Fatal("a feed was replaced on a quiet network")
 	}
-	m.announcedTx()
+	m.announcedTx(2)
 	clock.add(mpFeedProveWait)
 	if id, changed := m.rotate([]int32{1, 2}); !changed || id != 2 {
 		t.Fatalf("rotated to %d, %v; want 2", id, changed)
+	}
+}
+
+// TestMempoolFeedQuietAnswering checks that a feed gone quiet isn't replaced
+// while it has time left to answer a request, as the transactions can hold up
+// its filters on a slow link.
+func TestMempoolFeedQuietAnswering(t *testing.T) {
+	clock := &feedClock{now: intervalClock()}
+	m := newMempoolIntervals(1000, func() [][]byte { return nil },
+		func(*bchutil.Tx) {}, clock.get)
+	m.offer(1)
+	msg, _ := intervalOf(t, 1, 1, []byte{0x53, 0x4c}, 1)
+	msg.TxCount = 900
+	mustOnFilter(t, m, 1, msg)
+	clock.add(mpFeedQuietWait)
+	m.checkQuiet()
+	if m.relayOff() {
+		t.Fatal("a quiet feed is still trusted")
+	}
+	m.announcedTx(2)
+	requireRun(t, m.next(allowMempoolScore), 1, 1)
+	wait := mpTxsWaitFor(900)
+	if wait <= mpFeedProveWait {
+		t.Fatalf("the wait of %v is over before the feed has to prove itself", wait)
+	}
+	clock.add(wait - 1)
+	if m.rotateDue() {
+		t.Fatal("the feed is replaced while it has time to answer")
+	}
+	clock.add(1)
+	if !m.rotateDue() {
+		t.Fatal("the feed is kept after its time to answer")
+	}
+}
+
+// TestMempoolAnswerNotAnnounced checks that what a peer announces right after we
+// asked for its mempool doesn't show that the feed should have sent a filter,
+// and that what it announces later, or another peer does, shows it.
+func TestMempoolAnswerNotAnnounced(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		peer   int32
+		after  time.Duration
+		counts bool
+	}{
+		{"at once", 1, 0, false},
+		{"at the end of the wait", 1, mpMempoolAnswerWait - 1, false},
+		{"after the wait", 1, mpMempoolAnswerWait, true},
+		{"by another peer", 2, 0, true},
+	} {
+		clock := &feedClock{now: intervalClock()}
+		m := newMempoolIntervals(10, func() [][]byte { return nil },
+			func(*bchutil.Tx) {}, clock.get)
+		m.offer(1)
+		m.askedMempool(1)
+		clock.add(test.after)
+		m.announcedTx(test.peer)
+		clock.add(mpFeedProveWait)
+		if due := m.rotateDue(); due != test.counts {
+			t.Errorf("announced %s: the feed has to go %v, want %v",
+				test.name, due, test.counts)
+		}
+	}
+}
+
+// TestMempoolRequestFeeFilter checks that a peer is asked for its mempool without
+// the fee filter that turns announcements off, as a node leaves transactions
+// below it out of its answer, and that the filter is set again after it.
+func TestMempoolRequestFeeFilter(t *testing.T) {
+	s, _ := newFeedTestService(t, &feedClock{now: time.Now()})
+	sp, remote := connectFeedPeer(t, s)
+	s.offerMempoolFeed(sp)
+	ask := func() {
+		t.Helper()
+		if !s.mempoolRequests.ask(sp, [][]byte{feedMempoolEntry}, nil) {
+			t.Fatal("the peer couldn't be asked")
+		}
+		if fee := expect(t, remote.mempool, "mempool message"); fee != 0 {
+			t.Fatalf("asked for the mempool with a fee filter of %d", fee)
+		}
+	}
+	ask()
+	expectNone(t, remote.feeFilter, "feefilter while transactions are announced")
+
+	msg, _ := intervalOf(t, 1, 1, []byte{0x53, 0x4b}, 1)
+	remote.peer.QueueMessage(msg, nil)
+	if fee := expect(t, remote.feeFilter, "feefilter after a filter"); fee != bchutil.MaxSatoshi {
+		t.Fatalf("fee filter %d, want one above any fee", fee)
+	}
+	ask()
+	for _, want := range []int64{0, bchutil.MaxSatoshi} {
+		if fee := expect(t, remote.feeFilter, "feefilter around the request"); fee != want {
+			t.Fatalf("fee filter %d around the request, want %d", fee, want)
+		}
+	}
+}
+
+// TestMempoolRequestNewEntry checks that the transactions downloaded so far are
+// downloaded again when the filter of a mempool matches an entry that wasn't
+// looked for before, as they weren't checked against it, and not when it
+// matches only one that was.
+func TestMempoolRequestNewEntry(t *testing.T) {
+	s, _ := newFeedTestService(t, &feedClock{now: time.Now()})
+	sp, remote := connectFeedPeer(t, s)
+	r := s.mempoolRequests
+	r.peers = func() []*ServerPeer { return []*ServerPeer{sp} }
+	r.synced = func() bool { return true }
+	tx := bchutil.NewTx(intervalTx([]byte{0x51}, 1))
+	for _, test := range []struct {
+		name   string
+		entry  []byte
+		forget bool
+	}{
+		{"a new entry that is in the mempool", feedMempoolEntry, true},
+		{"the same entry again", feedMempoolEntry, false},
+		{"a new entry that isn't in the mempool", []byte{0x54, 0x02}, false},
+	} {
+		s.mempool.AddTransaction(tx)
+		r.request([][]byte{test.entry})
+		r.attempt()
+		expect(t, remote.mempool, "mempool message for "+test.name)
+		if have := s.mempool.HaveTransaction(tx.Hash()); have == test.forget {
+			t.Errorf("%s: have the transaction %v, want %v", test.name, have,
+				!test.forget)
+		}
+	}
+}
+
+// TestMempoolFeedReplacedOverTheWire checks that a match the feed didn't answer
+// for counts toward its ban score when it is replaced, not toward that of the
+// feed that takes its place.
+func TestMempoolFeedReplacedOverTheWire(t *testing.T) {
+	clock := &feedClock{now: time.Now()}
+	s, _ := newFeedTestService(t, clock)
+	watched := []byte{0x52, 0x4d}
+	key := builder.ScriptKey(watched)
+	s.mempoolRequests.request([][]byte{key[:]})
+	first, firstRemote := connectFeedPeer(t, s)
+	second, _ := connectFeedPeer(t, s)
+	s.offerMempoolFeed(first)
+	s.offerMempoolFeed(second)
+	msg, _ := intervalOf(t, 1, 12, watched, 1)
+	firstRemote.peer.QueueMessage(msg, nil)
+	expect(t, firstRemote.getTxs, "getmptxs")
+
+	clock.add(2 * mpFeedRotate)
+	s.rotateMempoolFeed()
+	if s.mempoolFeed.Load() != second {
+		t.Fatal("the feed wasn't replaced")
+	}
+	if score := first.banScore.Int(); score != mpNoMatchBanScore {
+		t.Errorf("ban score %d for a match without an answer, want %d", score,
+			mpNoMatchBanScore)
+	}
+	if score := second.banScore.Int(); score != 0 {
+		t.Errorf("ban score %d of the new feed", score)
 	}
 }
 

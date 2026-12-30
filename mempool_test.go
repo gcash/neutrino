@@ -90,3 +90,33 @@ func TestMempoolReportsSpends(t *testing.T) {
 		}
 	}
 }
+
+// TestMempoolCallbackUnlocked checks that a callback runs without the lock of
+// the mempool, so that it can watch another address, or broadcast a transaction
+// while a peer's goroutine waits to read what is watched.
+func TestMempoolCallbackUnlocked(t *testing.T) {
+	addrs := make([]bchutil.Address, 2)
+	for i := range addrs {
+		addr, err := bchutil.NewAddressPubKeyHash(bchutil.Hash160([]byte{byte(i)}),
+			&chaincfg.SimNetParams)
+		if err != nil {
+			t.Fatal(err)
+		}
+		addrs[i] = addr
+	}
+	script, err := txscript.PayToAddrScript(addrs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	mempool := NewMempool()
+	mempool.NotifyReceived(addrs[:1])
+	keys := make(chan int, 1)
+	mempool.RegisterCallback(func(*bchutil.Tx, *btcjson.BlockDetails) {
+		mempool.NotifyReceived(addrs[1:])
+		keys <- len(mempool.watchedScriptKeys())
+	})
+	go mempool.AddTransaction(bchutil.NewTx(intervalTx(script, 1)))
+	if n := expect(t, keys, "end of the callback"); n != 2 {
+		t.Fatalf("%d scripts are watched, want 2", n)
+	}
+}

@@ -72,9 +72,11 @@ import (
 // announcing transactions as they do on regular filters.  A feed that sends
 // none while transactions are announced to us is replaced by another peer,
 // and is not taken again while one that wasn't tried is left.  A feed that
-// proved it serves intervals and then sends nothing for mpFeedQuietWait has to
-// prove it again.  One that keeps serving is still replaced from time to time,
-// so that no one peer sees for long which large intervals we download.
+// proved it serves intervals and then sends no filter for mpFeedQuietWait has to
+// prove it again, though it isn't replaced while it has time left to answer a
+// request, as a large interval can hold up its filters on a slow link.  One that
+// keeps serving is still replaced from time to time, so that no one peer sees
+// for long which large intervals we download.
 
 const (
 	// DefaultMempoolFetchFloor is the floor used when none is configured.
@@ -118,11 +120,17 @@ const (
 	// peer is taken: six of the node's intervals.
 	mpFeedProveWait = 30 * time.Second
 
-	// mpFeedQuietWait is how long a feed that has proved itself can send
-	// nothing before it has to again: twelve of the node's intervals.  A
+	// mpFeedQuietWait is how long a feed that has proved itself can send no
+	// filter before it has to again: twelve of the node's intervals.  A
 	// node sends no filter for an interval without transactions, so on a
 	// quiet network peers announce the few there are.
 	mpFeedQuietWait = time.Minute
+
+	// mpMempoolAnswerWait is how long the transactions a peer announces
+	// after we asked for its mempool are taken for the answer.  They can be
+	// in the mempool since before the feed was asked for filters, so they
+	// don't show that it would have sent one.
+	mpMempoolAnswerWait = 30 * time.Second
 
 	// mpFeedRotate is about how long a feed that sends filters is kept
 	// before another peer is taken, give or take a third.
@@ -202,10 +210,11 @@ type mempoolIntervals struct {
 	deliver func(tx *bchutil.Tx)
 	now     func() time.Time
 
-	// ours returns a function that reports whether a transaction holds
-	// something we watch, as it is now, for the transactions of one
-	// interval.  When it is nil, every transaction does.
-	ours func() func(tx *bchutil.Tx) bool
+	// ours returns a function that reports whether a transaction of an
+	// interval, which can be only an ID, is one of ours or holds something
+	// we watch, as it is now, for the transactions of one interval.  When
+	// it is nil, every transaction does.
+	ours func() func(tx wire.MpTx) bool
 
 	// feedID is the feed peer, or noFeed.  intervals are the ones it has
 	// announced that we still keep, and order is their sequence numbers as
@@ -224,8 +233,7 @@ type mempoolIntervals struct {
 	// because their filter matched, until takeUnanswered.
 	unanswered uint32
 
-	// heard is when the feed last sent a new filter or transactions we
-	// asked for.
+	// heard is when the feed last sent a new filter.
 	heard time.Time
 
 	// proven is whether the feed has sent a filter, which shows that it
@@ -239,6 +247,9 @@ type mempoolIntervals struct {
 	// silent holds the peers that were feeds and sent no filter while
 	// transactions were announced to us.
 	silent map[int32]struct{}
+
+	// mempoolAsked holds when each peer was last asked for its mempool.
+	mempoolAsked map[int32]time.Time
 }
 
 // newMempoolIntervals returns an interval watcher.  floor is how many
@@ -259,6 +270,8 @@ func newMempoolIntervals(floor uint32, entries func() [][]byte,
 		now:       now,
 		intervals: make(map[uint32]*mpInterval),
 		silent:    make(map[int32]struct{}),
+
+		mempoolAsked: make(map[int32]time.Time),
 	}
 }
 
@@ -316,9 +329,9 @@ func (m *mempoolIntervals) relayOff() bool {
 	return m.feedID != noFeed && m.proven
 }
 
-// checkQuiet has a feed that sent nothing for mpFeedQuietWait prove again that
-// it serves filters, so that peers announce transactions, and rotate replaces
-// the feed if it stays silent while they do.
+// checkQuiet has a feed that sent no filter for mpFeedQuietWait prove again that
+// it serves them, so that peers announce transactions, and rotate replaces the
+// feed if it stays silent while they do.
 func (m *mempoolIntervals) checkQuiet() {
 	m.mtx.Lock()
 	defer m.mtx.Unlock()
@@ -341,19 +354,37 @@ func (m *mempoolIntervals) takeUnanswered() uint32 {
 	return n
 }
 
-// announcedTx notes that a peer announced a transaction to us, which shows that
-// a feed that serves filters would have sent some.
-func (m *mempoolIntervals) announcedTx() {
+// askedMempool notes that a peer is asked for its mempool, which it answers by
+// announcing the transactions in it.
+func (m *mempoolIntervals) askedMempool(peer int32) {
 	m.mtx.Lock()
 	defer m.mtx.Unlock()
-	if m.feedID != noFeed && !m.proven && m.announced.IsZero() {
-		m.announced = m.now()
+	m.mempoolAsked[peer] = m.now()
+}
+
+// announcedTx notes that a peer announced a transaction to us, which shows that
+// a feed that serves filters would have sent some, unless it can be the answer
+// to our request for the peer's mempool.
+func (m *mempoolIntervals) announcedTx(peer int32) {
+	m.mtx.Lock()
+	defer m.mtx.Unlock()
+	if m.feedID == noFeed || m.proven || !m.announced.IsZero() {
+		return
 	}
+	now := m.now()
+	if asked, ok := m.mempoolAsked[peer]; ok {
+		if now.Before(asked.Add(mpMempoolAnswerWait)) {
+			return
+		}
+		delete(m.mempoolAsked, peer)
+	}
+	m.announced = now
 }
 
 // rotateDue returns whether rotate would replace the feed now: one that sent
-// no filter for mpFeedProveWait after a transaction was announced to us, a
-// proven one that was kept its time, or none when there is none.
+// no filter for mpFeedProveWait after a transaction was announced to us and has
+// no time left to answer a request, a proven one that was kept its time, or none
+// when there is none.
 func (m *mempoolIntervals) rotateDue() bool {
 	m.mtx.Lock()
 	defer m.mtx.Unlock()
@@ -367,7 +398,9 @@ func (m *mempoolIntervals) rotateDueLocked() bool {
 	case m.feedID == noFeed:
 		return true
 	case !m.proven:
-		return !m.announced.IsZero() && !now.Before(m.announced.Add(mpFeedProveWait))
+		return !m.announced.IsZero() &&
+			!now.Before(m.announced.Add(mpFeedProveWait)) &&
+			(len(m.requests) == 0 || m.timeUp(now))
 	default:
 		return !now.Before(m.rotateAt)
 	}
@@ -390,13 +423,7 @@ func (m *mempoolIntervals) rotate(connected []int32) (int32, bool) {
 	}
 	candidates := m.candidates(old, connected)
 	if len(candidates) > 0 || !proven {
-		// The feed goes, and with it the matches it already failed to
-		// answer for.
-		for _, iv := range m.intervals {
-			if iv.state != intervalDone && iv.matched && iv.tries > 0 {
-				m.unanswered++
-			}
-		}
+		m.countUnanswered()
 	}
 	switch {
 	case len(candidates) > 0:
@@ -420,6 +447,23 @@ func (m *mempoolIntervals) rotate(connected []int32) (int32, bool) {
 	}
 }
 
+// countUnanswered counts the matches a feed that is replaced failed to answer
+// for: those that a finished request should have brought, and those of a request
+// older than its own wait.  A feed that answers the requests before it slowly
+// puts off when it is finished, but not this.
+func (m *mempoolIntervals) countUnanswered() {
+	now := m.now()
+	for _, iv := range m.intervals {
+		if iv.state == intervalDone || !iv.matched {
+			continue
+		}
+		req := iv.request
+		if iv.tries > 0 || req != nil && !now.Before(req.sent.Add(req.wait)) {
+			m.unanswered++
+		}
+	}
+}
+
 // candidates returns the connected peers that can become the feed in place of
 // old: those that weren't silent feeds.
 func (m *mempoolIntervals) candidates(old int32, connected []int32) []int32 {
@@ -439,6 +483,7 @@ func (m *mempoolIntervals) feedGone(gone int32, connected []int32) (int32, bool)
 	m.mtx.Lock()
 	defer m.mtx.Unlock()
 	delete(m.silent, gone)
+	delete(m.mempoolAsked, gone)
 	if m.feedID == noFeed || m.feedID != gone {
 		return noFeed, false
 	}
@@ -513,8 +558,9 @@ func (m *mempoolIntervals) fetch(msg *wire.MsgMpFilter) bool {
 		return true
 	}
 
-	// entries only reads the requester, which never calls back here, so
-	// holding this lock across it cannot deadlock.
+	// entries only reads the requester and the mempool, and neither calls
+	// anything with its lock held, so holding this lock across it cannot
+	// deadlock.
 	entries := m.entries()
 	if len(entries) == 0 {
 		return false
@@ -579,17 +625,19 @@ func (m *mempoolIntervals) finish() {
 	}
 }
 
+// timeUp returns whether the feed has had its time to answer the oldest request.
+func (m *mempoolIntervals) timeUp(now time.Time) bool {
+	since := m.requests[0].sent
+	if m.lastTxs.After(since) {
+		since = m.lastTxs
+	}
+	return !now.Before(since.Add(m.requests[0].wait))
+}
+
 // expire finishes the requests whose time is up, oldest first, and gives up the
 // intervals the feed no longer keeps.
 func (m *mempoolIntervals) expire(now time.Time) {
-	for len(m.requests) > 0 {
-		since := m.requests[0].sent
-		if m.lastTxs.After(since) {
-			since = m.lastTxs
-		}
-		if now.Before(since.Add(m.requests[0].wait)) {
-			break
-		}
+	for len(m.requests) > 0 && m.timeUp(now) {
 		m.finish()
 	}
 	for seq, iv := range m.intervals {
@@ -687,10 +735,10 @@ func (m *mempoolIntervals) runEnd(first uint32) uint32 {
 // or a full transaction with another ID than it is listed with, returns
 // errMpTxs and leaves the interval asked, so a later correct answer can still
 // be delivered.  The full transactions of an accepted answer are handed to
-// deliver without the lock held, and an entry that is only an id is skipped.
+// deliver without the lock held, and an entry that is only an ID is skipped.
 // It returns errMpTxsNoMatch, after delivering them, when the interval was
-// fetched because its filter matched and none of them holds something we
-// watch.
+// fetched because its filter matched and none of its transactions is one of
+// ours or holds something we watch.
 func (m *mempoolIntervals) onTxs(peer int32, msg *wire.MsgMpTxs) error {
 	m.mtx.Lock()
 
@@ -715,7 +763,6 @@ func (m *mempoolIntervals) onTxs(peer int32, msg *wire.MsgMpTxs) error {
 		return errMpTxs
 	}
 	m.lastTxs = m.now()
-	m.heard = m.lastTxs
 
 	// The feed answers in order, so the requests before this one are
 	// finished, and so is this one with its last interval.
@@ -744,7 +791,7 @@ func (m *mempoolIntervals) onTxs(peer int32, msg *wire.MsgMpTxs) error {
 	// which makes them known.
 	holdsOurs := !matched || ours == nil
 	if !holdsOurs {
-		holdsOurs = slices.ContainsFunc(txs, ours())
+		holdsOurs = slices.ContainsFunc(msg.Txs, ours())
 	}
 	for _, tx := range txs {
 		m.deliver(tx)

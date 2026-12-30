@@ -203,6 +203,9 @@ func TestMempoolIntervalFilters(t *testing.T) {
 // a second service, on the default floor, has it in its mempool only once
 // that interval has closed and been downloaded, and the payment is sent
 // after that. The floor of one then does not have the unrelated transaction.
+// It is reported once its address is watched and the node is asked for its
+// mempool, though announcements are off, as is the first transaction to that
+// address, which was downloaded before.
 func TestMempoolFetchFloorRequiresMatch(t *testing.T) {
 	node := newSimnet(t)
 	defer func() { _ = node.TearDown() }()
@@ -215,8 +218,8 @@ func TestMempoolFetchFloorRequiresMatch(t *testing.T) {
 	waitForIntervalHeaders(t, floor, node)
 
 	addr, script := newP2PKH(t)
-	_, otherScript := newP2PKH(t)
-	reported := make(chan *bchutil.Tx, 1)
+	otherAddr, otherScript := newP2PKH(t)
+	reported := make(chan *bchutil.Tx, 10)
 	floor.RegisterMempoolCallback(func(tx *bchutil.Tx, _ *btcjson.BlockDetails) {
 		select {
 		case reported <- tx:
@@ -229,7 +232,7 @@ func TestMempoolFetchFloorRequiresMatch(t *testing.T) {
 	// Until the feed has sent a filter, transactions are announced and
 	// downloaded as on regular filters.  A first transaction has the feed
 	// send one, which turns announcements off.
-	sendToNode(t, node, otherScript, 40000000)
+	first := sendToNode(t, node, otherScript, 40000000)
 	deadline := time.Now().Add(time.Minute)
 	for !floor.txRelayOff.Load() {
 		if time.Now().After(deadline) {
@@ -258,6 +261,23 @@ func TestMempoolFetchFloorRequiresMatch(t *testing.T) {
 	sum := unrelated.TxHash()
 	if floor.mempool.HaveTransaction(&sum) {
 		t.Fatalf("unrelated transaction %v was downloaded with floor 1", sum)
+	}
+
+	if !floor.txRelayOff.Load() {
+		t.Fatal("the node announces transactions again")
+	}
+	floor.NotifyMempoolReceived([]bchutil.Address{otherAddr})
+	floor.RequestMempoolFilter([]bchutil.Address{otherAddr}, nil)
+	missing := map[chainhash.Hash]struct{}{first.TxHash(): {}, sum: {}}
+	timeout := time.After(time.Minute)
+	for len(missing) > 0 {
+		select {
+		case tx := <-reported:
+			delete(missing, *tx.Hash())
+		case <-timeout:
+			t.Fatalf("%d of 2 payments to a new address weren't reported "+
+				"from the node's mempool within one minute", len(missing))
+		}
 	}
 }
 

@@ -339,7 +339,7 @@ func (sp *ServerPeer) OnInv(p *peer.Peer, msg *wire.MsgInv) {
 			// A transaction announced to us shows that a mempool
 			// interval feed that serves filters would send some.
 			if m := sp.server.mempoolIntervals; m != nil {
-				m.announcedTx()
+				m.announcedTx(sp.ID())
 			}
 			if sp.server.blocksOnly {
 				log.Tracef("Ignoring tx %s in inv from %v -- "+
@@ -443,20 +443,24 @@ func (s *ChainService) mempoolWatchEntries() [][]byte {
 // mempoolOurs returns a function that reports whether a transaction of a mempool
 // interval holds something we watch now: an output whose script or token
 // category we watch, or an input that spends from an address we watch.  A
-// transaction we broadcast does too.  One we merely have doesn't, as the feed
+// transaction we broadcast does too, also when it was mined before the feed
+// answered and only its ID is left.  One we merely have doesn't, as the feed
 // sent us most of those and could add one to an interval it made up.
-func (s *ChainService) mempoolOurs() func(tx *bchutil.Tx) bool {
+func (s *ChainService) mempoolOurs() func(tx wire.MpTx) bool {
 	watched := make(map[[32]byte]struct{})
 	for _, entry := range s.mempoolWatchEntries() {
 		if len(entry) == 32 {
 			watched[[32]byte(entry)] = struct{}{}
 		}
 	}
-	return func(tx *bchutil.Tx) bool {
-		if _, ok := s.broadcastTxs.Load(*tx.Hash()); ok {
+	return func(tx wire.MpTx) bool {
+		if _, ok := s.broadcastTxs.Load(tx.TxID); ok {
 			return true
 		}
-		for _, txOut := range tx.MsgTx().TxOut {
+		if tx.Tx == nil {
+			return false
+		}
+		for _, txOut := range tx.Tx.TxOut {
 			if _, ok := watched[builder.ScriptKey(txOut.PkScript)]; ok {
 				return true
 			}
@@ -467,7 +471,7 @@ func (s *ChainService) mempoolOurs() func(tx *bchutil.Tx) bool {
 				}
 			}
 		}
-		for _, txIn := range tx.MsgTx().TxIn {
+		for _, txIn := range tx.Tx.TxIn {
 			for _, script := range inputScripts(txIn) {
 				if _, ok := watched[builder.ScriptKey(script)]; ok {
 					return true
@@ -489,6 +493,29 @@ func (s *ChainService) banMempoolInterval(sp *ServerPeer, err error) {
 		log.Errorf("Unable to ban peer %v: %v", sp, banErr)
 	}
 	sp.Disconnect()
+}
+
+// watchMempools makes what asks our peers for the transactions in their mempools
+// once synced returns true and, on script filters, what learns of those admitted
+// later from the filters of intervals, by the given floor and clock.
+func (s *ChainService) watchMempools(floor uint32, synced func() bool,
+	now func() time.Time) {
+
+	s.mempoolRequests = newMempoolRequester(s.Peers, synced, s.quit)
+	s.mempoolRequests.filterType = s.filterType
+	s.mempoolRequests.sendMemPool = s.askMempool
+	s.mempoolRequests.forget = s.mempool.Clear
+	s.sendMessage = func(sp *ServerPeer, msg wire.Message) {
+		sp.QueueMessage(msg, nil)
+	}
+
+	// Interval filters take the place of transaction announcements once a
+	// feed sends them.  A service that only wants blocks asks for neither.
+	if s.filterType == wire.GCSFilterScripts && !s.blocksOnly {
+		s.mempoolIntervals = newMempoolIntervals(floor,
+			s.mempoolWatchEntries, s.deliverMempoolTx, now)
+		s.mempoolIntervals.ours = s.mempoolOurs
+	}
 }
 
 // askMempoolIntervals sends the feed a getmptxs for each pending run the ban
@@ -531,8 +558,9 @@ func scoreUnanswered(sp *ServerPeer, n uint32) {
 
 // rotateMempoolFeed replaces the feed when mempoolIntervals says it is time:
 // one that sent no filter while transactions were announced to us, one kept
-// its time, or none.  A feed that has gone quiet has to prove itself again
-// first, with peers announcing transactions.
+// its time, or none.  Then it has a feed that has gone quiet prove itself again,
+// with peers announcing transactions.  In this order a feed kept its time is
+// replaced when the process was suspended meanwhile, too.
 func (s *ChainService) rotateMempoolFeed() {
 	m := s.mempoolIntervals
 	if m == nil {
@@ -540,8 +568,6 @@ func (s *ChainService) rotateMempoolFeed() {
 	}
 	s.mempoolFeedMtx.Lock()
 	old := s.mempoolFeed.Load()
-	m.checkQuiet()
-	s.syncTxRelay()
 	var unanswered uint32
 	if m.rotateDue() {
 		if id, changed := m.rotate(s.connectedMempoolPeers()); changed {
@@ -549,6 +575,8 @@ func (s *ChainService) rotateMempoolFeed() {
 			s.useMempoolFeed(id)
 		}
 	}
+	m.checkQuiet()
+	s.syncTxRelay()
 	s.mempoolFeedMtx.Unlock()
 	if old != nil {
 		scoreUnanswered(old, unanswered)
@@ -1133,20 +1161,9 @@ func NewChainService(cfg Config) (*ChainService, error) {
 		})
 	}
 
-	s.mempoolRequests = newMempoolRequester(s.Peers, func() bool {
+	s.watchMempools(cfg.MempoolFetchFloor, func() bool {
 		return s.blockManager.BlockHeadersSynced()
-	}, s.quit)
-	s.mempoolRequests.filterType = s.filterType
-	s.sendMessage = func(sp *ServerPeer, msg wire.Message) {
-		sp.QueueMessage(msg, nil)
-	}
-	// Interval filters take the place of transaction announcements once a
-	// feed sends them.  A service that only wants blocks asks for neither.
-	if s.filterType == wire.GCSFilterScripts && !s.blocksOnly {
-		s.mempoolIntervals = newMempoolIntervals(cfg.MempoolFetchFloor,
-			s.mempoolWatchEntries, s.deliverMempoolTx, time.Now)
-		s.mempoolIntervals.ours = s.mempoolOurs
-	}
+	}, time.Now)
 
 	s.utxoScanner = NewUtxoScanner(&UtxoScannerConfig{
 		BestSnapshot: s.BestBlock,
@@ -1849,6 +1866,27 @@ func (s *ChainService) syncTxRelay() {
 	}
 	for _, sp := range s.mempoolPeers {
 		s.sendMessage(sp, wire.NewMsgFeeFilter(fee))
+	}
+}
+
+// askMempool asks a peer for the transactions in its mempool.  A node leaves
+// those that don't pass our fee filter out of its answer, so a filter that turns
+// announcements off is lifted for the request.  Only bchd serves the filter of
+// its mempool, which is asked for first, and it handles our messages one by one,
+// so the fee filter can be set again at once.
+func (s *ChainService) askMempool(sp *ServerPeer) {
+	s.mempoolFeedMtx.Lock()
+	defer s.mempoolFeedMtx.Unlock()
+	if m := s.mempoolIntervals; m != nil {
+		m.askedMempool(sp.ID())
+	}
+	off := s.txRelayOff.Load()
+	if off {
+		s.sendMessage(sp, wire.NewMsgFeeFilter(0))
+	}
+	s.sendMessage(sp, wire.NewMsgMemPool())
+	if off {
+		s.sendMessage(sp, wire.NewMsgFeeFilter(bchutil.MaxSatoshi))
 	}
 }
 
