@@ -113,6 +113,10 @@ type rescanOptions struct {
 	categoriesInSet int
 	categoryInputs  map[wire.OutPoint]struct{}
 
+	// watchedScriptKeys holds the script filter keys already added to
+	// watchList so duplicate scripts are added only once.
+	watchedScriptKeys map[[32]byte]struct{}
+
 	// filterType is the type of the filters the chain source syncs, which
 	// tells what the watch list holds: scripts and outpoints for regular
 	// filters, the keys of scripts and of token categories for script
@@ -250,10 +254,17 @@ var ErrCategoriesNeedScriptFilters = errors.New("token categories can only " +
 	"be watched on script filters")
 
 // watchScript adds a script to what block filters are matched with: the
-// script itself for regular filters, its key for script filters.
+// script itself for regular filters, its key once for script filters.
 func (ro *rescanOptions) watchScript(script []byte) {
 	if ro.filterType == wire.GCSFilterScripts {
 		key := builder.ScriptKey(script)
+		if _, ok := ro.watchedScriptKeys[key]; ok {
+			return
+		}
+		if ro.watchedScriptKeys == nil {
+			ro.watchedScriptKeys = make(map[[32]byte]struct{})
+		}
+		ro.watchedScriptKeys[key] = struct{}{}
 		ro.watchList = append(ro.watchList, key[:])
 		return
 	}
@@ -1595,6 +1606,9 @@ func (ro *rescanOptions) updateFilter(chain ChainSource, update *updateOptions,
 // spending a watched input.
 func (ro *rescanOptions) spendsWatchedInput(tx *bchutil.Tx) bool {
 	for _, in := range tx.MsgTx().TxIn {
+		if _, ok := ro.categoryInputs[in.PreviousOutPoint]; ok {
+			return true
+		}
 		for _, input := range ro.watchInputs {
 			if in.PreviousOutPoint == input.OutPoint {
 				return true
@@ -1681,10 +1695,6 @@ func (ro *rescanOptions) carriesWatchedCategory(tx *bchutil.Tx) bool {
 			ro.categoryInputs = make(map[wire.OutPoint]struct{})
 		}
 		ro.categoryInputs[outPoint] = struct{}{}
-		ro.watchInputs = append(ro.watchInputs, InputWithScript{
-			PkScript: out.PkScript,
-			OutPoint: outPoint,
-		})
 	}
 	return anyMatchingOutputs
 }

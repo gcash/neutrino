@@ -6,7 +6,9 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/gcash/bchd/chaincfg"
 	"github.com/gcash/bchd/chaincfg/chainhash"
+	"github.com/gcash/bchd/txscript"
 	"github.com/gcash/bchd/wire"
 	"github.com/gcash/bchutil"
 	"github.com/gcash/bchutil/gcs/builder"
@@ -274,19 +276,23 @@ func TestScriptFilterWatchList(t *testing.T) {
 			t.Fatal("a transaction with tokens of the watched category isn't found")
 		}
 	}
-	wantInput := InputWithScript{
-		OutPoint: wire.OutPoint{Hash: *tokens.Hash(), Index: 2},
-		PkScript: tokens.MsgTx().TxOut[2].PkScript,
+	wantOutPoint := wire.OutPoint{Hash: *tokens.Hash(), Index: 2}
+	if len(ro.watchInputs) != 0 {
+		t.Errorf("watchInputs %+v, want empty", ro.watchInputs)
 	}
-	if len(ro.watchInputs) != 1 || ro.watchInputs[0].OutPoint != wantInput.OutPoint ||
-		!bytes.Equal(ro.watchInputs[0].PkScript, wantInput.PkScript) {
-
-		t.Errorf("watched inputs %+v, want %+v", ro.watchInputs, wantInput)
+	if _, ok := ro.categoryInputs[wantOutPoint]; len(ro.categoryInputs) != 1 || !ok {
+		t.Errorf("categoryInputs %+v, want only %+v", ro.categoryInputs, wantOutPoint)
 	}
 	spender := wire.NewMsgTx(2)
-	spender.AddTxIn(wire.NewTxIn(&wantInput.OutPoint, nil))
+	spender.AddTxIn(wire.NewTxIn(&wantOutPoint, nil))
 	if !ro.spendsWatchedInput(bchutil.NewTx(spender)) {
 		t.Error("the spend of the output with tokens isn't found")
+	}
+	other := wire.NewMsgTx(2)
+	otherOutPoint := wire.OutPoint{Hash: chainhash.Hash{0xee}, Index: 1}
+	other.AddTxIn(wire.NewTxIn(&otherOutPoint, nil))
+	if ro.spendsWatchedInput(bchutil.NewTx(other)) {
+		t.Error("an unrelated outpoint matched categoryInputs")
 	}
 	if ro.carriesWatchedCategory(c.block.txs[2]) || len(ro.watchList) != 0 {
 		t.Error("a transaction without tokens is found, or the script that " +
@@ -294,5 +300,111 @@ func TestScriptFilterWatchList(t *testing.T) {
 	}
 	if (&rescanOptions{}).carriesWatchedCategory(tokens) {
 		t.Error("tokens are found with no category watched")
+	}
+}
+
+// TestScriptFilterWatchScriptDedup checks that watchScript adds each script
+// filter key only once across startup, repeated payments to a watched address,
+// and repeated input scripts, while still recording every created outpoint.
+func TestScriptFilterWatchScriptDedup(t *testing.T) {
+	addr, err := bchutil.NewAddressPubKeyHash(bytes.Repeat([]byte{0x42}, 20), &chaincfg.MainNetParams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addrScript, err := txscript.PayToAddrScript(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ro := &rescanOptions{
+		filterType: wire.GCSFilterScripts,
+		watchAddrs: []bchutil.Address{addr},
+	}
+	ro.watchScript(addrScript)
+
+	tx1 := scriptTestTx(addrScript, wire.OutPoint{Hash: chainhash.Hash{1}, Index: 0})
+	tx2 := scriptTestTx(addrScript, wire.OutPoint{Hash: chainhash.Hash{2}, Index: 0})
+	for i, tx := range []*wire.MsgTx{tx1, tx2} {
+		matched, err := ro.paysWatchedAddr(bchutil.NewTx(tx))
+		if err != nil || !matched {
+			t.Fatalf("tx %d: matched %v, err %v", i+1, matched, err)
+		}
+	}
+	// Simulate another watched input sharing the same script.
+	ro.watchScript(addrScript)
+
+	key := builder.ScriptKey(addrScript)
+	if len(ro.watchList) != 1 || !bytes.Equal(ro.watchList[0], key[:]) {
+		t.Fatalf("watchList %x, want single key %x", ro.watchList, key)
+	}
+	op1 := wire.OutPoint{Hash: tx1.TxHash(), Index: 0}
+	op2 := wire.OutPoint{Hash: tx2.TxHash(), Index: 0}
+	if len(ro.watchInputs) != 2 || ro.watchInputs[0].OutPoint != op1 || ro.watchInputs[1].OutPoint != op2 {
+		t.Fatalf("watchInputs %+v, want [%+v %+v]", ro.watchInputs, op1, op2)
+	}
+	for i, op := range []wire.OutPoint{op1, op2} {
+		spender := wire.NewMsgTx(2)
+		spender.AddTxIn(wire.NewTxIn(&op, nil))
+		if !ro.spendsWatchedInput(bchutil.NewTx(spender)) {
+			t.Errorf("spend of outpoint %d (%v) not detected", i+1, op)
+		}
+	}
+}
+
+// TestSearchOutputsScriptFilterUnsupportedScripts checks that SearchOutputs
+// rejects empty and OP_RETURN scripts on script filters in either direction
+// without fetching blocks, while regular filters still match OP_RETURN outputs.
+func TestSearchOutputsScriptFilterUnsupportedScripts(t *testing.T) {
+	normal := disputeScript(0xa1)
+	opReturnData := []byte{txscript.OP_RETURN, 0x04, 't', 'e', 's', 't'}
+	cases := []struct {
+		name    string
+		scripts [][]byte
+	}{
+		{"nil script", [][]byte{nil}},
+		{"empty script", [][]byte{{}}},
+		{"bare OP_RETURN", [][]byte{{txscript.OP_RETURN}}},
+		{"OP_RETURN with data", [][]byte{opReturnData}},
+		{"mixed normal and OP_RETURN", [][]byte{normal, opReturnData}},
+	}
+	c := newScriptSearchChain(t, 6, nil, nil)
+	for _, tc := range cases {
+		for _, dir := range []struct {
+			name        string
+			from, to    int32
+			wantReached int32
+		}{
+			{"up", 1, 6, 0},
+			{"down", 6, 1, 7},
+		} {
+			t.Run(tc.name+"/"+dir.name, func(t *testing.T) {
+				c.fetched = nil
+				reached, err := searchOutputs(c, tc.scripts, dir.from, dir.to,
+					func(FoundOutput) bool {
+						t.Error("unexpected output match")
+						return true
+					}, nil, nil, nil)
+				if !errors.Is(err, ErrScriptNotInScriptFilter) || reached != dir.wantReached {
+					t.Fatalf("got reached=%d err=%v, want reached=%d err=%v",
+						reached, err, dir.wantReached, ErrScriptNotInScriptFilter)
+				}
+				if len(c.fetched) != 0 {
+					t.Errorf("fetched blocks %v, want none", c.fetched)
+				}
+			})
+		}
+	}
+
+	pay := scriptTestTx(opReturnData, wire.OutPoint{Hash: chainhash.Hash{3}, Index: 0})
+	reg := newSpendTestChain(t, 6, map[int32][]*wire.MsgTx{4: {pay}})
+	var found []FoundOutput
+	reached, err := searchOutputs(reg, [][]byte{opReturnData}, 1, 6,
+		func(output FoundOutput) bool {
+			found = append(found, output)
+			return true
+		}, nil, nil, nil)
+	if err != nil || reached != 6 || len(found) != 1 || found[0].Height != 4 ||
+		found[0].Tx.TxHash() != pay.TxHash() {
+		t.Fatalf("regular filter OP_RETURN search: found %+v, reached %d, err %v",
+			found, reached, err)
 	}
 }

@@ -2,11 +2,19 @@ package neutrino
 
 import (
 	"bytes"
+	"errors"
 
 	"github.com/gcash/bchd/chaincfg/chainhash"
+	"github.com/gcash/bchd/txscript"
 	"github.com/gcash/bchd/wire"
 	"github.com/gcash/bchutil/gcs/builder"
 )
+
+// ErrScriptNotInScriptFilter is returned by SearchOutputs on script filters
+// when asked for an empty script or one starting with OP_RETURN, which script
+// filters do not hold.
+var ErrScriptNotInScriptFilter = errors.New("script filters don't hold " +
+	"empty or OP_RETURN scripts")
 
 // FoundOutput is a transaction that pays to one of the scripts that
 // SearchOutputs looks for.
@@ -24,8 +32,10 @@ type FoundOutput struct {
 
 // SearchOutputs scans block filters for the blocks that pay to the passed output
 // scripts, from height from to height to, both included, in that direction: up,
-// or down when from is above to.  A filter holds every output script its block
-// pays to, so a search needs nothing but the scripts.
+// or down when from is above to.  A regular filter holds every non-empty output
+// script its block pays to, including OP_RETURN.  A script filter leaves out
+// empty scripts and scripts starting with OP_RETURN, so SearchOutputs returns
+// ErrScriptNotInScriptFilter for those on script filters.
 //
 // found is called with each transaction that pays to one of the scripts, in the
 // order of their blocks and then within each block, and returns whether to go
@@ -50,11 +60,18 @@ func searchOutputs(source searchSource, scripts [][]byte, from, to int32,
 	quit, shutdown <-chan struct{}) (int32, error) {
 
 	// A regular filter holds the scripts a block pays, a script filter
-	// their keys.
+	// their keys (omitting empty and OP_RETURN scripts).
 	match := scripts
 	if source.FilterType() == wire.GCSFilterScripts {
+		reached := from - 1
+		if from > to {
+			reached = from + 1
+		}
 		match = make([][]byte, len(scripts))
 		for i, script := range scripts {
+			if len(script) == 0 || script[0] == txscript.OP_RETURN {
+				return reached, ErrScriptNotInScriptFilter
+			}
 			key := builder.ScriptKey(script)
 			match[i] = key[:]
 		}
@@ -111,8 +128,10 @@ func paysTo(script []byte, scripts [][]byte) bool {
 // regular filters it returns ErrCategoriesNeedScriptFilters.  A script filter
 // also matches the blocks that spend an output of the category, which are
 // fetched and report nothing unless they also create one.  Going up, the
-// first transaction found for a category is the one that created it, as
-// tokens of a category exist only from its genesis on.
+// first block found for a category is the one that created it, as tokens of a
+// category exist only from its genesis on; within that block, CTOR can list a
+// transfer before the genesis transaction, so callers looking for genesis need
+// to check the whole block.
 //
 // found is called with each transaction that creates an output of one of the
 // categories, in the order of their blocks and then within each block, and
