@@ -3,6 +3,7 @@ package neutrino
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -290,14 +291,29 @@ func TestRollBackRemovesBrokenOtherFilterHeaders(t *testing.T) {
 	})
 }
 
-// openFiles returns how many files the process has open, or -1 where that
-// can't be told.
-func openFiles() int {
+// openFilesInDir returns the open file descriptors pointing inside dir, or
+// false where /proc/self/fd is unavailable.
+func openFilesInDir(dir string) ([]string, bool) {
 	entries, err := os.ReadDir("/proc/self/fd")
 	if err != nil {
-		return -1
+		return nil, false
 	}
-	return len(entries)
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		resolved = filepath.Clean(dir)
+	}
+	prefix := resolved + string(filepath.Separator)
+	var files []string
+	for _, entry := range entries {
+		target, err := os.Readlink(filepath.Join("/proc/self/fd", entry.Name()))
+		if err != nil {
+			continue
+		}
+		if strings.HasPrefix(target, prefix) {
+			files = append(files, target)
+		}
+	}
+	return files, true
 }
 
 // TestNewChainServiceClosesFiles checks that NewChainService closes the
@@ -343,7 +359,7 @@ func TestNewChainServiceClosesFiles(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			dir, db := headerStoresDir(t)
 			fType := prepare(t, dir, db)
-			before := openFiles()
+			before, ok := openFilesInDir(dir)
 			_, err := NewChainService(Config{
 				DataDir:     dir,
 				Database:    db,
@@ -353,9 +369,11 @@ func TestNewChainServiceClosesFiles(t *testing.T) {
 			if err == nil {
 				t.Fatal("the service was made")
 			}
-			if before >= 0 {
-				if after := openFiles(); after != before {
-					t.Fatalf("%d files open after a failed start, %d before", after, before)
+			if ok {
+				after, afterOK := openFilesInDir(dir)
+				if afterOK && len(after) != len(before) {
+					t.Fatalf("%d files open in %s after a failed start (%v), %d before (%v)",
+						len(after), dir, after, len(before), before)
 				}
 				return
 			}
