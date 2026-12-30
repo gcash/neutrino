@@ -3,6 +3,7 @@ package neutrino
 import (
 	"errors"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"time"
 
@@ -34,15 +35,21 @@ import (
 //
 // An interval to download is pending until the ban score has room for a
 // getmptxs.  One request asks for the oldest pending sequence and every
-// pending sequence that follows it with no gap.  Those become asked.  An
-// asked interval whose transactions have not arrived is pending again after
-// mpTxsWait, plus the time its run's transactions take over a slow link,
-// counted from the request or from the last transactions the feed sent,
-// whichever is later, so a large run still arriving is not asked for twice:
-// the node always sends the first interval of a run and may stop once it has
-// sent 32MB, so a missing tail is reached by asking again, when it is first.
-// An interval asked mpTxsTries times without an answer, or that the feed's
-// newer intervals have pushed out of the hour a node keeps, is given up.
+// pending sequence that follows it with no gap.  Those become asked.
+//
+// A node answers requests in the order it got them, and the intervals of one
+// in the order of their sequences, so an answer to a request shows that those
+// sent before it are finished.  The oldest unfinished request is finished,
+// too, once mpTxsWait has passed, plus the time its transactions take over a
+// slow link, counted from the request or from the last transactions the feed
+// sent, whichever is later, so a large run still arriving is not asked for
+// twice.  What a finished request left unanswered is pending again.  The node
+// always sends the first interval of a run and stops before it has sent more
+// than 8MB, so a missing tail is reached by asking again, when it is first.
+// An interval that mpTxsTries requests should have brought and didn't, or that
+// the feed's newer intervals have pushed out of the hour a node keeps, is given
+// up.  When its filter had matched, the feed has learned that and sent nothing
+// for it, so it counts like a match that holds nothing we watch.
 // Pending intervals are requested again on each later filter and once a
 // second, so a match is fetched once the score has decayed even when no
 // later interval arrives.
@@ -65,8 +72,9 @@ import (
 // announcing transactions as they do on regular filters.  A feed that sends
 // none while transactions are announced to us is replaced by another peer,
 // and is not taken again while one that wasn't tried is left.  A feed that
-// proved it serves intervals is still replaced from time to time, so that no
-// one peer sees for long which large intervals we download.
+// proved it serves intervals and then sends nothing for mpFeedQuietWait has to
+// prove it again.  One that keeps serving is still replaced from time to time,
+// so that no one peer sees for long which large intervals we download.
 
 const (
 	// DefaultMempoolFetchFloor is the floor used when none is configured.
@@ -79,10 +87,8 @@ const (
 	// mpTxsBanScore is what bchd adds to a peer's ban score for a getmptxs.
 	mpTxsBanScore = 2
 
-	// mpTxsWait is how long an asked interval stays asked before it is asked
-	// again, besides the time its run takes to arrive.  The node stops a
-	// run once the transactions it has sent pass 32MB, so the tail can be
-	// missing, and a message can be lost.
+	// mpTxsWait is how long the feed has to answer a request, besides the
+	// time the transactions take to arrive.
 	mpTxsWait = 30 * time.Second
 
 	// mpTxBytes and mpSlowLinkRate size how long a run takes to arrive: a
@@ -91,13 +97,18 @@ const (
 	mpTxBytes      = 400
 	mpSlowLinkRate = 16 * 1024
 
-	// mpTxsTries is how many times an interval is asked for before it is
-	// given up.
+	// mpTxsWaitMaxTxs is the most transactions a request is waited for, as
+	// the feed claims their number.  bchd closes an interval at 10,000
+	// transactions, and answers a request with no more than 8MB.
+	mpTxsWaitMaxTxs = 10000
+
+	// mpTxsTries is how many requests an interval can be missing from the
+	// answers of before it is given up.
 	mpTxsTries = 3
 
 	// mpNoMatchBanScore is added to the persistent ban score of a feed for
 	// an interval fetched on a match whose transactions hold nothing we
-	// watch.  An honest feed sends one now and then, as a filter matches
+	// watch, or that it never sent.  An honest feed sends one now and then, as a filter matches
 	// by chance and a transaction can be mined before we ask for it.  A
 	// feed that makes them up to probe what we watch is banned after ten.
 	mpNoMatchBanScore = 10
@@ -106,6 +117,12 @@ const (
 	// has, from the first transaction announced to us, before another
 	// peer is taken: six of the node's intervals.
 	mpFeedProveWait = 30 * time.Second
+
+	// mpFeedQuietWait is how long a feed that has proved itself can send
+	// nothing before it has to again: twelve of the node's intervals.  A
+	// node sends no filter for an interval without transactions, so on a
+	// quiet network peers announce the few there are.
+	mpFeedQuietWait = time.Minute
 
 	// mpFeedRotate is about how long a feed that sends filters is kept
 	// before another peer is taken, give or take a third.
@@ -139,7 +156,7 @@ const (
 	// intervalPending is waiting for a getmptxs.
 	intervalPending intervalState = iota
 
-	// intervalAsked was included in a getmptxs at askedAt.
+	// intervalAsked was included in a getmptxs that isn't finished.
 	intervalAsked
 
 	// intervalDone was delivered, or was not downloaded because it is at
@@ -153,15 +170,26 @@ type mpInterval struct {
 	hash    chainhash.Hash
 	txCount uint32
 	state   intervalState
-	askedAt time.Time
 
-	// wait is how long the interval stays asked, and tries how many times
-	// it was asked for.
-	wait  time.Duration
-	tries int
+	// request is the one that asked for it, while it is asked, and tries is
+	// how many finished requests should have brought it and didn't.
+	request *mpRequest
+	tries   int
 
 	// matched is whether it is downloaded because its filter matched.
 	matched bool
+}
+
+// mpRequest is a getmptxs the feed hasn't finished answering.
+type mpRequest struct {
+	first, last uint32
+	sent        time.Time
+	wait        time.Duration
+
+	// answered is whether an interval of it arrived, and top the highest
+	// that did.
+	answered bool
+	top      uint32
 }
 
 // mempoolIntervals is the feed's intervals.  It decides which to download,
@@ -174,20 +202,31 @@ type mempoolIntervals struct {
 	deliver func(tx *bchutil.Tx)
 	now     func() time.Time
 
-	// ours reports whether a transaction holds something we watch.  When
-	// it is nil, every transaction does.
-	ours func(tx *bchutil.Tx) bool
+	// ours returns a function that reports whether a transaction holds
+	// something we watch, as it is now, for the transactions of one
+	// interval.  When it is nil, every transaction does.
+	ours func() func(tx *bchutil.Tx) bool
 
 	// feedID is the feed peer, or noFeed.  intervals are the ones it has
 	// announced that we still keep, and order is their sequence numbers as
 	// they arrived, so the oldest can be dropped.  newest is the highest
-	// sequence the feed announced, and lastTxs when it last sent the
-	// transactions of an interval we asked for.
+	// sequence the feed announced, lastTxs when it last sent the
+	// transactions of an interval we asked for, and requests those it
+	// hasn't finished, in the order they were sent.
 	feedID    int32
 	intervals map[uint32]*mpInterval
 	order     []uint32
 	newest    uint32
 	lastTxs   time.Time
+	requests  []*mpRequest
+
+	// unanswered counts the intervals given up that the feed was asked for
+	// because their filter matched, until takeUnanswered.
+	unanswered uint32
+
+	// heard is when the feed last sent a new filter or transactions we
+	// asked for.
+	heard time.Time
 
 	// proven is whether the feed has sent a filter, which shows that it
 	// serves them.  rotateAt is when a proven feed is replaced, and
@@ -241,6 +280,9 @@ func (m *mempoolIntervals) takeFeed(id int32) {
 	m.intervals = make(map[uint32]*mpInterval)
 	m.order = nil
 	m.newest = 0
+	m.lastTxs = time.Time{}
+	m.requests = nil
+	m.heard = m.now()
 	m.proven = false
 	m.announced = time.Time{}
 
@@ -272,6 +314,31 @@ func (m *mempoolIntervals) relayOff() bool {
 	m.mtx.Lock()
 	defer m.mtx.Unlock()
 	return m.feedID != noFeed && m.proven
+}
+
+// checkQuiet has a feed that sent nothing for mpFeedQuietWait prove again that
+// it serves filters, so that peers announce transactions, and rotate replaces
+// the feed if it stays silent while they do.
+func (m *mempoolIntervals) checkQuiet() {
+	m.mtx.Lock()
+	defer m.mtx.Unlock()
+	if m.feedID != noFeed && m.proven &&
+		!m.now().Before(m.heard.Add(mpFeedQuietWait)) {
+
+		m.proven = false
+		m.announced = time.Time{}
+	}
+}
+
+// takeUnanswered returns how many intervals were given up since the last call
+// that the feed was asked for because their filter matched.  After a rotate
+// that replaced the feed, they are those of the feed before.
+func (m *mempoolIntervals) takeUnanswered() uint32 {
+	m.mtx.Lock()
+	defer m.mtx.Unlock()
+	n := m.unanswered
+	m.unanswered = 0
+	return n
 }
 
 // announcedTx notes that a peer announced a transaction to us, which shows that
@@ -322,6 +389,15 @@ func (m *mempoolIntervals) rotate(connected []int32) (int32, bool) {
 		m.silent[old] = struct{}{}
 	}
 	candidates := m.candidates(old, connected)
+	if len(candidates) > 0 || !proven {
+		// The feed goes, and with it the matches it already failed to
+		// answer for.
+		for _, iv := range m.intervals {
+			if iv.state != intervalDone && iv.matched && iv.tries > 0 {
+				m.unanswered++
+			}
+		}
+	}
 	switch {
 	case len(candidates) > 0:
 		m.takeFeed(candidates[rand.IntN(len(candidates))])
@@ -370,6 +446,7 @@ func (m *mempoolIntervals) feedGone(gone int32, connected []int32) (int32, bool)
 	if candidates := m.candidates(gone, connected); len(candidates) > 0 {
 		next = candidates[rand.IntN(len(candidates))]
 	}
+	m.unanswered = 0
 	m.takeFeed(next)
 	return m.feedID, true
 }
@@ -406,6 +483,7 @@ func (m *mempoolIntervals) onFilter(peer int32, msg *wire.MsgMpFilter) error {
 	}
 
 	// A filter shows that the feed serves them.
+	m.heard = m.now()
 	m.proven = true
 	m.announced = time.Time{}
 
@@ -455,16 +533,82 @@ func (m *mempoolIntervals) remember(seq uint32, iv *mpInterval) {
 	m.intervals[seq] = iv
 	m.order = append(m.order, seq)
 	for len(m.order) > mpIntervalsKept {
+		if old := m.intervals[m.order[0]]; old != nil {
+			m.giveUp(old)
+		}
 		delete(m.intervals, m.order[0])
 		m.order = m.order[1:]
 	}
 }
 
+// giveUp stops downloading an interval.  One the feed was asked for because its
+// filter matched counts as unanswered: the feed has learned of the match.
+func (m *mempoolIntervals) giveUp(iv *mpInterval) {
+	if iv.state != intervalDone && iv.matched &&
+		(iv.state == intervalAsked || iv.tries > 0) {
+
+		m.unanswered++
+	}
+	iv.state = intervalDone
+	iv.request = nil
+}
+
+// finish ends the oldest request: the feed sends nothing more for it.  What it
+// left unanswered is pending again, or given up.  An interval after the last
+// one that arrived can be the tail the node cut off, which isn't held against
+// it, as the next request starts there.
+func (m *mempoolIntervals) finish() {
+	req := m.requests[0]
+	m.requests[0] = nil
+	m.requests = m.requests[1:]
+	for seq, iv := range m.intervals {
+		if iv.request != req {
+			continue
+		}
+		iv.request = nil
+		if !req.answered || seq < req.top {
+			iv.tries++
+		}
+		if iv.tries >= mpTxsTries {
+			log.Debugf("Giving up mempool interval %d after %d "+
+				"requests", seq, iv.tries)
+			m.giveUp(iv)
+			continue
+		}
+		iv.state = intervalPending
+	}
+}
+
+// expire finishes the requests whose time is up, oldest first, and gives up the
+// intervals the feed no longer keeps.
+func (m *mempoolIntervals) expire(now time.Time) {
+	for len(m.requests) > 0 {
+		since := m.requests[0].sent
+		if m.lastTxs.After(since) {
+			since = m.lastTxs
+		}
+		if now.Before(since.Add(m.requests[0].wait)) {
+			break
+		}
+		m.finish()
+	}
+	for seq, iv := range m.intervals {
+		// A node keeps an hour of intervals, and doesn't answer for
+		// one it no longer keeps.
+		if iv.state != intervalDone &&
+			uint64(seq)+mpIntervalsKept <= uint64(m.newest) {
+
+			log.Debugf("Giving up mempool interval %d, which the feed "+
+				"no longer keeps", seq)
+			m.giveUp(iv)
+		}
+	}
+}
+
 // next returns a getmptxs for the oldest run of pending intervals, after
-// turning asks older than mpTxsWait back into pending.  take is called once,
-// and only when there is a run; a false take leaves the run pending and
-// returns nil.  There is no feed, or nothing is pending, when it returns nil
-// without calling take.
+// finishing the requests whose time is up.  take is called once, and only when
+// there is a run; a false take leaves the run pending and returns nil.  There
+// is no feed, or nothing is pending, when it returns nil without calling take.
 func (m *mempoolIntervals) next(take func() bool) *wire.MsgGetMpTxs {
 	m.mtx.Lock()
 	defer m.mtx.Unlock()
@@ -473,37 +617,7 @@ func (m *mempoolIntervals) next(take func() bool) *wire.MsgGetMpTxs {
 	}
 
 	now := m.now()
-	for seq, iv := range m.intervals {
-		if iv.state == intervalDone {
-			continue
-		}
-
-		// A node keeps an hour of intervals, and doesn't answer for
-		// one it no longer keeps.
-		if uint64(seq)+mpIntervalsKept <= uint64(m.newest) {
-			log.Debugf("Giving up mempool interval %d, which the feed "+
-				"no longer keeps", seq)
-			iv.state = intervalDone
-			continue
-		}
-		if iv.state != intervalAsked {
-			continue
-		}
-		since := iv.askedAt
-		if m.lastTxs.After(since) {
-			since = m.lastTxs
-		}
-		if now.Before(since.Add(iv.wait)) {
-			continue
-		}
-		if iv.tries >= mpTxsTries {
-			log.Debugf("Giving up mempool interval %d after %d "+
-				"requests", seq, iv.tries)
-			iv.state = intervalDone
-			continue
-		}
-		iv.state = intervalPending
-	}
+	m.expire(now)
 	first, ok := m.oldestPending()
 	if !ok {
 		return nil
@@ -512,30 +626,27 @@ func (m *mempoolIntervals) next(take func() bool) *wire.MsgGetMpTxs {
 	if !take() {
 		return nil
 	}
+	req := &mpRequest{first: first, last: last, sent: now}
 	var runTxs uint64
 	for seq := first; ; seq++ {
-		runTxs += uint64(m.intervals[seq].txCount)
-		if seq == last {
-			break
-		}
-	}
-	wait := mpTxsWaitFor(runTxs)
-	for seq := first; ; seq++ {
 		iv := m.intervals[seq]
+		runTxs += uint64(iv.txCount)
 		iv.state = intervalAsked
-		iv.askedAt = now
-		iv.wait = wait
-		iv.tries++
+		iv.request = req
 		if seq == last {
 			break
 		}
 	}
+	req.wait = mpTxsWaitFor(runTxs)
+	m.requests = append(m.requests, req)
 	return wire.NewMsgGetMpTxs(wire.GCSFilterScripts, first, last)
 }
 
-// mpTxsWaitFor returns how long a run of intervals with txs transactions in
-// all stays asked: mpTxsWait, and the time they take over a slow link.
+// mpTxsWaitFor returns how long the feed has to answer a request for intervals
+// with txs transactions in all: mpTxsWait, and the time they take over a slow
+// link, up to mpTxsWaitMaxTxs of them.
 func mpTxsWaitFor(txs uint64) time.Duration {
+	txs = min(txs, mpTxsWaitMaxTxs)
 	return mpTxsWait + time.Duration(txs*mpTxBytes*uint64(time.Second)/mpSlowLinkRate)
 }
 
@@ -603,8 +714,23 @@ func (m *mempoolIntervals) onTxs(peer int32, msg *wire.MsgMpTxs) error {
 		m.mtx.Unlock()
 		return errMpTxs
 	}
-	iv.state = intervalDone
 	m.lastTxs = m.now()
+	m.heard = m.lastTxs
+
+	// The feed answers in order, so the requests before this one are
+	// finished, and so is this one with its last interval.
+	req := iv.request
+	iv.state = intervalDone
+	iv.request = nil
+	if !req.answered || msg.Seq > req.top {
+		req.answered, req.top = true, msg.Seq
+	}
+	for m.requests[0] != req {
+		m.finish()
+	}
+	if msg.Seq == req.last {
+		m.finish()
+	}
 	matched, ours := iv.matched, m.ours
 	var txs []*bchutil.Tx
 	for i := range msg.Txs {
@@ -617,11 +743,8 @@ func (m *mempoolIntervals) onTxs(peer int32, msg *wire.MsgMpTxs) error {
 	// What we watch is looked for before the transactions are delivered,
 	// which makes them known.
 	holdsOurs := !matched || ours == nil
-	for _, tx := range txs {
-		if holdsOurs {
-			break
-		}
-		holdsOurs = ours(tx)
+	if !holdsOurs {
+		holdsOurs = slices.ContainsFunc(txs, ours())
 	}
 	for _, tx := range txs {
 		m.deliver(tx)

@@ -7,6 +7,7 @@ import (
 	"github.com/gcash/bchd/btcjson"
 	"github.com/gcash/bchd/chaincfg/chainhash"
 	"github.com/gcash/bchd/txscript"
+	"github.com/gcash/bchd/wire"
 	"github.com/gcash/bchutil"
 	"github.com/gcash/bchutil/gcs/builder"
 )
@@ -69,13 +70,6 @@ func (mp *Mempool) AddTransaction(tx *bchutil.Tx) {
 	}
 }
 
-// spendsWatched is spendsWatchedAddr for a caller that doesn't hold the lock.
-func (mp *Mempool) spendsWatched(tx *bchutil.Tx) bool {
-	mp.mtx.RLock()
-	defer mp.mtx.RUnlock()
-	return mp.spendsWatchedAddr(tx)
-}
-
 // watchedScriptKeys returns the keys of the scripts of the watched addresses,
 // which script filters are matched with.
 func (mp *Mempool) watchedScriptKeys() [][]byte {
@@ -91,17 +85,23 @@ func (mp *Mempool) watchedScriptKeys() [][]byte {
 // pays, or the redeem script whose hash the P2SH output it spends pays.
 func (mp *Mempool) spendsWatchedAddr(tx *bchutil.Tx) bool {
 	for _, txIn := range tx.MsgTx().TxIn {
-		pushes, err := txscript.PushedData(txIn.SignatureScript)
-		if err != nil || len(pushes) == 0 {
-			continue
-		}
-		for _, script := range spentScripts(pushes[len(pushes)-1]) {
+		for _, script := range inputScripts(txIn) {
 			if _, ok := mp.watchedScripts[string(script)]; ok {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// inputScripts returns the output scripts that txIn could spend, by the last push
+// of its signature script.
+func inputScripts(txIn *wire.TxIn) [][]byte {
+	pushes, err := txscript.PushedData(txIn.SignatureScript)
+	if err != nil || len(pushes) == 0 {
+		return nil
+	}
+	return spentScripts(pushes[len(pushes)-1])
 }
 
 // spentScripts returns the output scripts that an input whose signature script

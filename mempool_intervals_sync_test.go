@@ -152,10 +152,10 @@ func waitForMempoolTx(t *testing.T, svc *ChainService, hash chainhash.Hash, what
 
 // TestMempoolIntervalFilters checks end to end that a ChainService syncing
 // script filters, watching an address, hears of a payment the node admits to
-// its mempool afterwards. The peer doesn't announce transactions to this
-// service, so the payment can only have come from an interval filter. A
-// transaction that pays nothing the service watches is also downloaded,
-// because an interval smaller than the default floor is taken whatever it holds.
+// its mempool afterwards. A transaction that pays nothing the service watches is
+// also downloaded, because an interval smaller than the default floor is taken
+// whatever it holds, and because the peer announces transactions until it has
+// sent a filter.
 func TestMempoolIntervalFilters(t *testing.T) {
 	node := newSimnet(t)
 	defer func() { _ = node.TearDown() }()
@@ -177,8 +177,8 @@ func TestMempoolIntervalFilters(t *testing.T) {
 	svc.RequestMempoolFilter([]bchutil.Address{addr}, nil)
 
 	// The watched script is not in the mempool yet, so the filter of the
-	// whole mempool does not match. The unrelated transaction can only
-	// arrive by its interval being downloaded.
+	// whole mempool does not match. The unrelated transaction arrives by an
+	// announcement or by its interval being downloaded.
 	unrelated := sendToNode(t, node, otherScript, 50000000)
 	waitForMempoolTx(t, svc, unrelated.TxHash(),
 		"a transaction that pays nothing watched")
