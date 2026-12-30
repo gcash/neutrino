@@ -235,14 +235,14 @@ type blockManager struct {
 	scriptTrees scriptTreeSource
 
 	// scriptDisputeSilentMtx guards scriptDisputeSilent, which tracks
-	// synced peers that stay silent across consecutive unsettled script
-	// filter disputes.
+	// peers that stay silent across consecutive unsettled script filter
+	// disputes.
 	scriptDisputeSilentMtx sync.Mutex
 	scriptDisputeSilent    map[string]scriptSilentPeer
 
-	// scriptPeerSynced reports whether addr is connected and synced to
-	// height, returning an identifier for that connection instance.
-	scriptPeerSynced func(addr string, height uint32) (connected, synced bool, peerID any)
+	// scriptPeerConn reports whether addr is connected, returning an
+	// identifier for that connection instance.
+	scriptPeerConn func(addr string) (connected bool, peerID any)
 
 	// disconnectScriptPeer disconnects addr without banning it.
 	disconnectScriptPeer func(addr string)
@@ -333,12 +333,12 @@ func newBlockManager(s *ChainService,
 		firstPeerSignal:     firstPeerSignal,
 		filterRollbackSubs:  make(map[uint64]chan uint32),
 		scriptDisputeSilent: make(map[string]scriptSilentPeer),
-		scriptPeerSynced: func(addr string, height uint32) (bool, bool, any) {
+		scriptPeerConn: func(addr string) (bool, any) {
 			sp := s.PeerByAddr(addr)
 			if sp == nil || !sp.Connected() {
-				return false, false, nil
+				return false, nil
 			}
-			return true, sp.LastBlock() >= int32(height), sp
+			return true, sp
 		},
 		disconnectScriptPeer: func(addr string) {
 			if sp := s.PeerByAddr(addr); sp != nil {

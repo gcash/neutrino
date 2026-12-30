@@ -2,6 +2,8 @@ package neutrino
 
 import (
 	"errors"
+	"io"
+	"net"
 	"os"
 	"slices"
 	"strings"
@@ -484,10 +486,10 @@ func TestRepairScriptFilterHeaders(t *testing.T) {
 	}
 }
 
-// TestSilentScriptPeerDisconnectedWithoutBan checks that a synced peer that
-// stays silent across scriptDisputeSilentTries unsettled disputes in a row is
-// disconnected without being banned, while unsynced peers stay connected and
-// answering or reconnecting resets the streak.
+// TestSilentScriptPeerDisconnectedWithoutBan checks that a peer that stays
+// silent across scriptDisputeSilentTries unsettled disputes in a row is
+// disconnected without being banned regardless of its reported block height,
+// while answering or reconnecting resets the streak.
 func TestSilentScriptPeerDisconnectedWithoutBan(t *testing.T) {
 	run := func(t *testing.T, mode string) {
 		rt := setupScriptRepairTest(t)
@@ -501,14 +503,13 @@ func TestSilentScriptPeerDisconnectedWithoutBan(t *testing.T) {
 			silent.served = nil
 		}
 
-		synced := true
 		connID := 1
 		var disconnected []string
-		rt.bm.scriptPeerSynced = func(addr string, _ uint32) (bool, bool, any) {
+		rt.bm.scriptPeerConn = func(addr string) (bool, any) {
 			if addr == repairPeer2 {
-				return true, synced, connID
+				return true, connID
 			}
-			return true, true, 0
+			return true, 0
 		}
 		rt.bm.disconnectScriptPeer = func(addr string) {
 			disconnected = append(disconnected, addr)
@@ -545,27 +546,82 @@ func TestSilentScriptPeerDisconnectedWithoutBan(t *testing.T) {
 	t.Run("silent on proof", func(t *testing.T) { run(t, "proof") })
 	t.Run("silent on filter", func(t *testing.T) { run(t, "filter") })
 
-	t.Run("unsynced peer stays connected", func(t *testing.T) {
+	t.Run("low reported height still disconnected", func(t *testing.T) {
 		rt := setupScriptRepairTest(t)
 		c := rt.chain
 		rt.addPeer(t, repairPeer1, c.honest())
 		silent := rt.addPeer(t, repairPeer2, omitLeaf(c))
 		silent.tree.silent = true
-		var disconnected []string
-		rt.bm.scriptPeerSynced = func(addr string, _ uint32) (bool, bool, any) {
-			return true, addr != repairPeer2, addr
+
+		rt.bm.server.quit = make(chan struct{})
+		rt.bm.server.query = make(chan interface{})
+
+		sp := newServerPeer(rt.bm.server, false)
+		var err error
+		sp.Peer, err = peer.NewOutboundPeer(
+			&peer.Config{ChainParams: &chaincfg.SimNetParams},
+			repairPeer2,
+		)
+		if err != nil {
+			t.Fatal(err)
 		}
-		rt.bm.disconnectScriptPeer = func(addr string) {
-			disconnected = append(disconnected, addr)
+		local, remote := net.Pipe()
+		sp.associate(local)
+		go func() { _, _ = io.Copy(io.Discard, remote) }()
+		t.Cleanup(func() {
+			sp.Disconnect()
+			_ = remote.Close()
+			sp.WaitForDisconnect()
+			close(rt.bm.server.quit)
+		})
+
+		sp.UpdateLastBlockHeight(1)
+		if !sp.Connected() {
+			t.Fatal("expected peer to be connected")
 		}
-		for i := 0; i < scriptDisputeSilentTries+2; i++ {
+		if sp.LastBlock() >= int32(c.block.height) {
+			t.Fatalf("reported height %d is not below block height %d",
+				sp.LastBlock(), c.block.height)
+		}
+
+		go func() {
+			for {
+				select {
+				case query := <-rt.bm.server.query:
+					query.(getPeersMsg).reply <- []*ServerPeer{sp}
+				case <-rt.bm.server.quit:
+					return
+				}
+			}
+		}()
+
+		for i := 1; i < scriptDisputeSilentTries; i++ {
 			_, err := rt.bm.detectBadScriptPeers(&c.block.header, c.block.height, rt.claims())
 			if !errors.Is(err, errScriptDisputeUnsettled) {
-				t.Fatalf("try %d: got %v", i, err)
+				t.Fatalf("try %d: got %v, want errScriptDisputeUnsettled", i, err)
 			}
+			if !sp.Connected() {
+				t.Fatalf("try %d: peer disconnected early", i)
+			}
+			rt.assertBanned(t)
 		}
-		if len(disconnected) != 0 {
-			t.Fatalf("unsynced peer was disconnected: %v", disconnected)
+
+		_, err = rt.bm.detectBadScriptPeers(&c.block.header, c.block.height, rt.claims())
+		if !errors.Is(err, errScriptDisputeUnsettled) {
+			t.Fatalf("try %d: got %v, want errScriptDisputeUnsettled", scriptDisputeSilentTries, err)
+		}
+		done := make(chan struct{})
+		go func() {
+			sp.WaitForDisconnect()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for peer with low reported height to disconnect")
+		}
+		if sp.Connected() {
+			t.Fatal("peer with low reported height stayed connected")
 		}
 		rt.assertBanned(t)
 	})
@@ -577,8 +633,8 @@ func TestSilentScriptPeerDisconnectedWithoutBan(t *testing.T) {
 		p2 := rt.addPeer(t, repairPeer2, c.honest())
 		p2.served = nil
 		var disconnected []string
-		rt.bm.scriptPeerSynced = func(addr string, _ uint32) (bool, bool, any) {
-			return true, true, addr
+		rt.bm.scriptPeerConn = func(addr string) (bool, any) {
+			return true, addr
 		}
 		rt.bm.disconnectScriptPeer = func(addr string) {
 			disconnected = append(disconnected, addr)
@@ -608,6 +664,51 @@ func TestSilentScriptPeerDisconnectedWithoutBan(t *testing.T) {
 		}
 		if len(disconnected) != 0 {
 			t.Fatalf("streak was not reset on answer: %v", disconnected)
+		}
+		rt.assertBanned(t)
+	})
+
+	t.Run("reconnect resets streak", func(t *testing.T) {
+		rt := setupScriptRepairTest(t)
+		c := rt.chain
+		rt.addPeer(t, repairPeer1, c.honest())
+		silent := rt.addPeer(t, repairPeer2, omitLeaf(c))
+		silent.tree.silent = true
+		connID := 1
+		var disconnected []string
+		rt.bm.scriptPeerConn = func(addr string) (bool, any) {
+			if addr == repairPeer2 {
+				return true, connID
+			}
+			return true, 0
+		}
+		rt.bm.disconnectScriptPeer = func(addr string) {
+			disconnected = append(disconnected, addr)
+		}
+		for i := 1; i < scriptDisputeSilentTries; i++ {
+			_, err := rt.bm.detectBadScriptPeers(&c.block.header, c.block.height, rt.claims())
+			if !errors.Is(err, errScriptDisputeUnsettled) {
+				t.Fatalf("conn 1 try %d: got %v, want errScriptDisputeUnsettled", i, err)
+			}
+		}
+		connID = 2
+		for i := 1; i < scriptDisputeSilentTries; i++ {
+			_, err := rt.bm.detectBadScriptPeers(&c.block.header, c.block.height, rt.claims())
+			if !errors.Is(err, errScriptDisputeUnsettled) {
+				t.Fatalf("conn 2 try %d: got %v, want errScriptDisputeUnsettled", i, err)
+			}
+		}
+		if len(disconnected) != 0 {
+			t.Fatalf("streak was not reset on reconnect: %v", disconnected)
+		}
+		rt.assertBanned(t)
+
+		_, err := rt.bm.detectBadScriptPeers(&c.block.header, c.block.height, rt.claims())
+		if !errors.Is(err, errScriptDisputeUnsettled) {
+			t.Fatalf("conn 2 try %d: got %v, want errScriptDisputeUnsettled", scriptDisputeSilentTries, err)
+		}
+		if !slices.Equal(disconnected, []string{repairPeer2}) {
+			t.Fatalf("disconnected %v, want [%s]", disconnected, repairPeer2)
 		}
 		rt.assertBanned(t)
 	})
