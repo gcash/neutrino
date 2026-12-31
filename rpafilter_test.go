@@ -636,6 +636,14 @@ type rpaAsk struct {
 	slow map[string]bool
 }
 
+// asks returns how often a peer was asked.  An ask that nobody waits for any
+// more can still run, so it takes the lock.
+func (a *rpaAsk) asks(peer string) int {
+	a.mtx.Lock()
+	defer a.mtx.Unlock()
+	return a.asked[peer]
+}
+
 func (a *rpaAsk) ask(peer string, request wire.Message, answers func(wire.Message) bool,
 	_ replyWait, quit <-chan struct{}) (wire.Message, error) {
 
@@ -749,25 +757,28 @@ func TestChainRPASource(t *testing.T) {
 			}
 		}
 		// Its filters are handed over without asking for them again.
-		before := a.asked["filters"]
+		before := a.asks("filters")
 		kept, err := src.filters("filters", 10, run, nil)
-		if err != nil || len(kept) != len(run) || a.asked["filters"] != before {
+		if err != nil || len(kept) != len(run) || a.asks("filters") != before {
 			t.Errorf("round %d: the filters given for the hashes were asked for again "+
-				"(%d asks, then %d): %v, %v", round, before, a.asked["filters"], kept, err)
+				"(%d asks, then %d): %v, %v", round, before, a.asks("filters"), kept, err)
 		}
 	}
-	if cfheaders["filters"] != 1 {
+	a.mtx.Lock()
+	asked := cfheaders["filters"]
+	a.mtx.Unlock()
+	if asked != 1 {
 		t.Errorf("a peer that serves filters and no filter hashes was asked for "+
-			"them %d times, want 1", cfheaders["filters"])
+			"them %d times, want 1", asked)
 	}
 	// Asked for filter hashes and then for filters in the first two rounds,
 	// and not at all after.
-	if a.asked["old"] != 4 {
+	if asked = a.asks("old"); asked != 4 {
 		t.Errorf("a peer that gives neither filter hashes nor filters was asked %d times, "+
-			"want 4", a.asked["old"])
+			"want 4", asked)
 	}
-	if a.asked["slow"] != 3 {
-		t.Errorf("a slow peer was asked %d times, want 3", a.asked["slow"])
+	if asked = a.asks("slow"); asked != 3 {
+		t.Errorf("a slow peer was asked %d times, want 3", asked)
 	}
 }
 

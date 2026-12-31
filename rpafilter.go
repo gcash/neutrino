@@ -496,8 +496,8 @@ func searchRPAPrefixes(src rpaSource, prefixes []RPAPrefix, start, end int32,
 	}()
 	prepare := func(from int32) <-chan rpaPrepared {
 		ready := make(chan rpaPrepared, 1)
+		to := min(from+rpaFilterBatch-1, end)
 		go func() {
-			to := min(from+rpaFilterBatch-1, end)
 			run, err := prepareRPARun(src, from, to, opts.minPeers, runQuit)
 			ready <- rpaPrepared{run: run, err: err}
 		}()
