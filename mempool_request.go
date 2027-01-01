@@ -64,23 +64,35 @@ type mempoolRequester struct {
 	now    func() time.Time
 	quit   <-chan struct{}
 
+	// filterType is the filter we ask for the mempool with.  The zero value
+	// is the regular filter.
+	filterType wire.FilterType
+
 	// timeout is how long a peer has to send the filter of its mempool,
 	// and dropWindow is mempoolDropWindow.
 	timeout    time.Duration
 	dropWindow time.Duration
+
+	// sendMemPool asks a peer for its mempool, and forget has the
+	// transactions we downloaded so far downloaded again when a peer lists
+	// them.
+	sendMemPool func(sp *ServerPeer)
+	forget      func()
 
 	// wake is signalled when a request is wanted.
 	wake chan struct{}
 
 	// mtx guards the fields below.  entries are the scripts and the
 	// serialized outpoints we watch, as the filter of a mempool holds
-	// them.  wanted is set while a request is wanted, and wants counts the
-	// times it was set, so that a request that comes while the peers are
-	// asked isn't taken as answered.  dropped holds the hosts of the peers
-	// that disconnected right after a request, and stalled when each peer
-	// that didn't answer one can be asked again.
+	// them, and fresh those that no request has looked for yet.  wanted is
+	// set while a request is wanted, and wants counts the times it was set,
+	// so that a request that comes while the peers are asked isn't taken as
+	// answered.  dropped holds the hosts of the peers that disconnected
+	// right after a request, and stalled when each peer that didn't answer
+	// one can be asked again.
 	mtx     sync.Mutex
 	entries map[string]struct{}
+	fresh   map[string]struct{}
 	wanted  bool
 	wants   uint64
 	dropped map[string]struct{}
@@ -99,22 +111,48 @@ func newMempoolRequester(peers func() []*ServerPeer, synced func() bool,
 		quit:       quit,
 		timeout:    QueryTimeout,
 		dropWindow: mempoolDropWindow,
-		wake:       make(chan struct{}, 1),
-		entries:    make(map[string]struct{}),
-		dropped:    make(map[string]struct{}),
-		stalled:    make(map[*ServerPeer]time.Time),
+		sendMemPool: func(sp *ServerPeer) {
+			sp.QueueMessage(wire.NewMsgMemPool(), nil)
+		},
+		forget:  func() {},
+		wake:    make(chan struct{}, 1),
+		entries: make(map[string]struct{}),
+		fresh:   make(map[string]struct{}),
+		dropped: make(map[string]struct{}),
+		stalled: make(map[*ServerPeer]time.Time),
 	}
 }
 
 // request adds entries, scripts and serialized outpoints, to those we watch,
 // and asks for the mempool.
 func (r *mempoolRequester) request(entries [][]byte) {
-	r.mtx.Lock()
-	for _, entry := range entries {
-		r.entries[string(entry)] = struct{}{}
-	}
-	r.mtx.Unlock()
+	r.watch(entries)
 	r.want()
+}
+
+// watch adds entries to those we watch without asking for the mempool.  The next
+// request looks for them too.
+func (r *mempoolRequester) watch(entries [][]byte) {
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+	for _, entry := range entries {
+		if _, ok := r.entries[string(entry)]; !ok {
+			r.entries[string(entry)] = struct{}{}
+			r.fresh[string(entry)] = struct{}{}
+		}
+	}
+}
+
+// entryList returns a copy of the entries we watch, so a caller can match a
+// filter against them without holding the requester's lock.
+func (r *mempoolRequester) entryList() [][]byte {
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+	entries := make([][]byte, 0, len(r.entries))
+	for entry := range r.entries {
+		entries = append(entries, []byte(entry))
+	}
+	return entries
 }
 
 // want asks for the mempool, if there is anything we watch.
@@ -169,16 +207,23 @@ func (r *mempoolRequester) attempt() {
 	for entry := range r.entries {
 		entries = append(entries, []byte(entry))
 	}
+	fresh := make([][]byte, 0, len(r.fresh))
+	for entry := range r.fresh {
+		fresh = append(fresh, []byte(entry))
+	}
 	r.mtx.Unlock()
 
 	if !wanted || !r.synced() {
 		return
 	}
 	for _, sp := range r.candidates() {
-		if !r.ask(sp, entries) {
+		if !r.ask(sp, entries, fresh) {
 			continue
 		}
 		r.mtx.Lock()
+		for _, entry := range fresh {
+			delete(r.fresh, string(entry))
+		}
 		if r.wants == wants {
 			r.wanted = false
 		}
@@ -234,8 +279,10 @@ func (r *mempoolRequester) candidates() []*ServerPeer {
 // has no room for both, or didn't answer.  The caller then tries another
 // peer, and the request stays wanted until a peer finishes it.  It returns
 // true once sp has answered and any mempool message the answer calls for was
-// sent.
-func (r *mempoolRequester) ask(sp *ServerPeer, entries [][]byte) bool {
+// sent.  When the filter matches fresh, the entries that no request has looked
+// for yet, a transaction we downloaded before we watched them may be the one
+// that matched, so those are forgotten first.
+func (r *mempoolRequester) ask(sp *ServerPeer, entries, fresh [][]byte) bool {
 	filterScore, mempoolScore := mempoolBanScores(sp.UserAgent())
 
 	// Count the filter and hold room for the mempool message, which no
@@ -262,7 +309,7 @@ func (r *mempoolRequester) ask(sp *ServerPeer, entries [][]byte) bool {
 		close(subQuit)
 	}()
 
-	sp.QueueMessage(wire.NewMsgGetCFMempool(wire.GCSFilterRegular), nil)
+	sp.QueueMessage(wire.NewMsgGetCFMempool(r.filterType), nil)
 	r.watchDrop(sp)
 
 	timeout := time.After(r.timeout)
@@ -272,7 +319,7 @@ func (r *mempoolRequester) ask(sp *ServerPeer, entries [][]byte) bool {
 			// The filter of the mempool comes with no block hash,
 			// which tells it from the filters of blocks.
 			cfilter, ok := m.msg.(*wire.MsgCFilter)
-			if !ok || cfilter.FilterType != wire.GCSFilterRegular ||
+			if !ok || cfilter.FilterType != r.filterType ||
 				cfilter.BlockHash != (chainhash.Hash{}) {
 
 				continue
@@ -296,7 +343,11 @@ func (r *mempoolRequester) ask(sp *ServerPeer, entries [][]byte) bool {
 				// mempool message is counted for it.
 				sp.mempoolScore.claim(mempoolScore)
 				held = false
-				sp.QueueMessage(wire.NewMsgMemPool(), nil)
+				isNew, err := filter.MatchAny(key, fresh)
+				if err == nil && isNew {
+					r.forget()
+				}
+				r.sendMemPool(sp)
 				r.watchDrop(sp)
 			}
 			return true
