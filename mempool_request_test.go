@@ -6,9 +6,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gcash/bchd/chaincfg"
 	"github.com/gcash/bchd/chaincfg/chainhash"
 	"github.com/gcash/bchd/peer"
 	"github.com/gcash/bchd/wire"
+	"github.com/gcash/bchutil"
 	"github.com/gcash/bchutil/gcs"
 	"github.com/gcash/bchutil/gcs/builder"
 )
@@ -46,7 +48,7 @@ func connectMempoolPeer(t *testing.T, s *ChainService,
 
 	p := &mempoolTestPeer{ping: make(chan struct{}, 1)}
 	p.sp = connectTestPeer(t, s, services, peer.MessageListeners{
-		OnGetCFMempool: func(remote *peer.Peer, _ *wire.MsgGetCFMempool) {
+		OnGetCFMempool: func(remote *peer.Peer, msg *wire.MsgGetCFMempool) {
 			atomic.AddInt32(&p.getFilter, 1)
 			if p.silent.Load() {
 				return
@@ -56,8 +58,7 @@ func connectMempoolPeer(t *testing.T, s *ChainService,
 				return
 			}
 			remote.QueueMessage(wire.NewMsgCFilter(
-				wire.GCSFilterRegular, &chainhash.Hash{},
-				filterBytes,
+				msg.FilterType, &chainhash.Hash{}, filterBytes,
 			), nil)
 		},
 		OnMemPool: func(*peer.Peer, *wire.MsgMemPool) {
@@ -198,6 +199,61 @@ func TestMempoolRequestMatches(t *testing.T) {
 			}
 			if r.wantsMempool() {
 				t.Fatal("still wants the mempool after the filter came")
+			}
+		})
+	}
+}
+
+// TestMempoolRequestReceived checks that an address given to
+// NotifyMempoolReceived alone has nothing asked for when it is given, but is
+// looked for by the next request, as when the process was suspended, and that
+// the transactions downloaded before it was watched are then downloaded again.
+// In blocks only mode nothing is asked for.
+func TestMempoolRequestReceived(t *testing.T) {
+	addr, err := bchutil.NewAddressPubKeyHash(make([]byte, 20), &chaincfg.SimNetParams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name       string
+		filterType wire.FilterType
+		blocksOnly bool
+		want       int32
+	}{
+		{"regular filters", wire.GCSFilterRegular, false, 1},
+		{"script filters", wire.GCSFilterScripts, false, 1},
+		{"blocks only", wire.GCSFilterScripts, true, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s, _ := newPeerTestService(t)
+			s.filterType, s.blocksOnly = test.filterType, test.blocksOnly
+			s.mempool = NewMempool()
+			p := connectMempoolPeer(t, s, wire.SFNodeCF|wire.SFNodeBloom,
+				"0.22.5", s.mempoolEntries([]bchutil.Address{addr}), false)
+			s.watchMempools(0, func() bool { return true }, time.Now)
+			r := s.mempoolRequests
+			r.peers = func() []*ServerPeer { return []*ServerPeer{p.sp} }
+
+			tx := bchutil.NewTx(intervalTx([]byte{0x51}, 1))
+			s.mempool.AddTransaction(tx)
+			s.NotifyMempoolReceived([]bchutil.Address{addr})
+			r.attempt()
+			if getFilter, getMempool := p.requests(t); getFilter != 0 || getMempool != 0 {
+				t.Fatalf("asked for the filter %d times and the mempool "+
+					"%d for an address that was only given", getFilter,
+					getMempool)
+			}
+
+			r.want()
+			r.attempt()
+			if getFilter, getMempool := p.requests(t); getFilter != test.want ||
+				getMempool != test.want {
+
+				t.Fatalf("asked for the filter %d times and the mempool "+
+					"%d, want %d of each", getFilter, getMempool, test.want)
+			}
+			if have := s.mempool.HaveTransaction(tx.Hash()); have != (test.want == 0) {
+				t.Errorf("have the transaction from before: %v", have)
 			}
 		})
 	}
