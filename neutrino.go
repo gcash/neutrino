@@ -417,7 +417,7 @@ func (sp *ServerPeer) OnMpFilter(_ *peer.Peer, msg *wire.MsgMpFilter) {
 // OnMpTxs is invoked when a peer sends the transactions of an interval of its
 // mempool.  A message that is not what the peer announced bans and
 // disconnects the peer.  An interval fetched on a match that holds nothing
-// we watch adds to the peer's ban score.
+// that matched adds to the peer's ban score.
 func (sp *ServerPeer) OnMpTxs(_ *peer.Peer, msg *wire.MsgMpTxs) {
 	s := sp.server
 	m := s.mempoolIntervals
@@ -432,54 +432,40 @@ func (sp *ServerPeer) OnMpTxs(_ *peer.Peer, msg *wire.MsgMpTxs) {
 	}
 }
 
-// mempoolWatchEntries returns what the filter of a large mempool interval is
-// matched with: the keys of the scripts RequestMempoolFilter was given, and
-// of the addresses NotifyMempoolReceived was, whose payments reach the
-// callbacks.
-func (s *ChainService) mempoolWatchEntries() [][]byte {
-	return append(s.mempoolRequests.entryList(), s.mempool.watchedScriptKeys()...)
-}
-
-// mempoolOurs returns a function that reports whether a transaction of a mempool
-// interval holds something we watch now: an output whose script or token
-// category we watch, or an input that spends from an address we watch.  A
-// transaction we broadcast does too, also when it was mined before the feed
-// answered and only its ID is left.  One we merely have doesn't, as the feed
-// sent us most of those and could add one to an interval it made up.
-func (s *ChainService) mempoolOurs() func(tx wire.MpTx) bool {
-	watched := make(map[[32]byte]struct{})
-	for _, entry := range s.mempoolWatchEntries() {
-		if len(entry) == 32 {
-			watched[[32]byte(entry)] = struct{}{}
-		}
-	}
-	return func(tx wire.MpTx) bool {
-		if _, ok := s.broadcastTxs.Load(tx.TxID); ok {
-			return true
-		}
-		if tx.Tx == nil {
+// mempoolTxHolds returns whether a transaction of a mempool interval holds one of
+// keys: in an output, as its script or token category, or in an input, as a
+// script it can spend.  When only the ID is left of a transaction, as it was
+// mined before the feed answered, and we broadcast it, the one we sent is looked
+// at.  We can't tell for any other.
+func (s *ChainService) mempoolTxHolds(mpTx wire.MpTx, keys map[string]struct{}) bool {
+	tx := mpTx.Tx
+	if tx == nil {
+		sent, ok := s.broadcastTxs.Load(mpTx.TxID)
+		if !ok {
 			return false
 		}
-		for _, txOut := range tx.Tx.TxOut {
-			if _, ok := watched[builder.ScriptKey(txOut.PkScript)]; ok {
+		tx = sent.(*wire.MsgTx)
+	}
+	holds := func(key [32]byte) bool {
+		_, ok := keys[string(key[:])]
+		return ok
+	}
+	for _, txOut := range tx.TxOut {
+		if holds(builder.ScriptKey(txOut.PkScript)) ||
+			!txOut.TokenData.IsEmpty() &&
+				holds(builder.CategoryKey(txOut.TokenData.CategoryID)) {
+
+			return true
+		}
+	}
+	for _, txIn := range tx.TxIn {
+		for _, script := range inputScripts(txIn) {
+			if holds(builder.ScriptKey(script)) {
 				return true
 			}
-			if !txOut.TokenData.IsEmpty() {
-				key := builder.CategoryKey(txOut.TokenData.CategoryID)
-				if _, ok := watched[key]; ok {
-					return true
-				}
-			}
 		}
-		for _, txIn := range tx.Tx.TxIn {
-			for _, script := range inputScripts(txIn) {
-				if _, ok := watched[builder.ScriptKey(script)]; ok {
-					return true
-				}
-			}
-		}
-		return false
 	}
+	return false
 }
 
 // banMempoolInterval bans and disconnects a feed that sent a mempool interval
@@ -513,8 +499,8 @@ func (s *ChainService) watchMempools(floor uint32, synced func() bool,
 	// feed sends them.  A service that only wants blocks asks for neither.
 	if s.filterType == wire.GCSFilterScripts && !s.blocksOnly {
 		s.mempoolIntervals = newMempoolIntervals(floor,
-			s.mempoolWatchEntries, s.deliverMempoolTx, now)
-		s.mempoolIntervals.ours = s.mempoolOurs
+			s.mempoolRequests.entryList, s.deliverMempoolTx, now)
+		s.mempoolIntervals.holds = s.mempoolTxHolds
 	}
 }
 
@@ -957,8 +943,8 @@ type ChainService struct {
 	txRelayOff   atomic.Bool
 	mempoolPeers map[int32]*ServerPeer
 
-	// broadcastTxs holds the hashes of the transactions SendTransaction was
-	// given.  It has no lock in common with mempool, whose callbacks may
+	// broadcastTxs holds the transactions SendTransaction was given, by
+	// hash.  It has no lock in common with mempool, whose callbacks may
 	// broadcast.
 	broadcastTxs sync.Map
 
@@ -1328,18 +1314,26 @@ func (s *ChainService) RegisterMempoolCallback(onRecvTx func(tx *bchutil.Tx, blo
 }
 
 // NotifyMempoolReceived registers addresses to receive a callback on when a transaction
-// paying to them enters the mempool.
+// paying to them enters the mempool.  It asks our peers for nothing, as a
+// request made when a wallet takes up addresses because one was paid would tell
+// the peer which payment it was.  The requests for their mempools that
+// RequestMempoolFilter describes look for these addresses too.
 func (s *ChainService) NotifyMempoolReceived(addrs []bchutil.Address) {
 	s.mempool.NotifyReceived(addrs)
+	if !s.blocksOnly {
+		s.mempoolRequests.watch(s.mempoolEntries(addrs))
+	}
 }
 
 // RequestMempoolFilter asks our peers for the transactions in their mempools
 // that pay one of addrs or spend one of outPoints, such as those sent while we
 // were stopped, which then reach the callbacks of the mempool as announced
 // transactions do.  It asks once the block headers are synced, and again for
-// everything asked for so far when we regain peers after having none, or when
-// the process was suspended, as transactions sent meanwhile weren't announced
-// to us.  It returns at once, and does nothing in blocks only mode.
+// everything asked for so far, and the addresses NotifyMempoolReceived was
+// given, when we regain peers after having none, when the process was
+// suspended, or when another peer becomes the mempool interval feed, as
+// transactions sent meanwhile weren't announced to us.  It returns at once, and
+// does nothing in blocks only mode.
 func (s *ChainService) RequestMempoolFilter(addrs []bchutil.Address,
 	outPoints []wire.OutPoint) {
 
@@ -1347,28 +1341,30 @@ func (s *ChainService) RequestMempoolFilter(addrs []bchutil.Address,
 		return
 	}
 
-	// A script filter holds the script of each output a transaction
-	// spends, not the outpoint, and a wallet's outpoints pay its own
-	// addresses, which are watched already.
-	if s.filterType == wire.GCSFilterScripts {
-		entries := make([][]byte, 0, len(addrs))
-		for _, addr := range addrs {
-			script, err := txscript.PayToAddrScript(addr)
-			if err != nil {
-				log.Errorf("Unable to watch %v in the mempool: %v", addr,
-					err)
+	// The filter of a mempool holds the scripts that its transactions pay
+	// and the outpoints that they spend.  A script filter holds the script
+	// of each output they spend, not the outpoint, and a wallet's outpoints
+	// pay its own addresses, which are watched already.
+	entries := s.mempoolEntries(addrs)
+	if s.filterType != wire.GCSFilterScripts {
+		for i := range outPoints {
+			var buf bytes.Buffer
+			if err := outPoints[i].Serialize(&buf); err != nil {
+				log.Errorf("Unable to watch %v in the mempool: %v",
+					outPoints[i], err)
 				continue
 			}
-			key := builder.ScriptKey(script)
-			entries = append(entries, key[:])
+			entries = append(entries, buf.Bytes())
 		}
-		s.mempoolRequests.request(entries)
-		return
 	}
+	s.mempoolRequests.request(entries)
+}
 
-	// The filter of a mempool holds the scripts that its transactions pay
-	// and the outpoints that they spend.
-	entries := make([][]byte, 0, len(addrs)+len(outPoints))
+// mempoolEntries returns what the filter of a mempool holds for the
+// transactions that pay addrs: their scripts, or the keys of these in a script
+// filter, which also holds them for the transactions that spend from addrs.
+func (s *ChainService) mempoolEntries(addrs []bchutil.Address) [][]byte {
+	entries := make([][]byte, 0, len(addrs))
 	for _, addr := range addrs {
 		script, err := txscript.PayToAddrScript(addr)
 		if err != nil {
@@ -1376,18 +1372,13 @@ func (s *ChainService) RequestMempoolFilter(addrs []bchutil.Address,
 				err)
 			continue
 		}
+		if s.filterType == wire.GCSFilterScripts {
+			key := builder.ScriptKey(script)
+			script = key[:]
+		}
 		entries = append(entries, script)
 	}
-	for i := range outPoints {
-		var buf bytes.Buffer
-		if err := outPoints[i].Serialize(&buf); err != nil {
-			log.Errorf("Unable to watch %v in the mempool: %v",
-				outPoints[i], err)
-			continue
-		}
-		entries = append(entries, buf.Bytes())
-	}
-	s.mempoolRequests.request(entries)
+	return entries
 }
 
 // rollBackToHeight rolls back all blocks until it hits the specified height.
@@ -1922,7 +1913,7 @@ func disconnectPeer(peerList map[int32]*ServerPeer,
 // transaction broadcast through this method will be rebroadcast upon every
 // change of the tip of the chain.
 func (s *ChainService) SendTransaction(tx *wire.MsgTx) error {
-	s.broadcastTxs.Store(tx.TxHash(), struct{}{})
+	s.broadcastTxs.Store(tx.TxHash(), tx)
 
 	// TODO(roasbeef): pipe through querying interface
 	return s.broadcaster.Broadcast(tx)

@@ -110,13 +110,13 @@ func TestMempoolCallbackUnlocked(t *testing.T) {
 	}
 	mempool := NewMempool()
 	mempool.NotifyReceived(addrs[:1])
-	keys := make(chan int, 1)
-	mempool.RegisterCallback(func(*bchutil.Tx, *btcjson.BlockDetails) {
+	have := make(chan bool, 1)
+	mempool.RegisterCallback(func(tx *bchutil.Tx, _ *btcjson.BlockDetails) {
 		mempool.NotifyReceived(addrs[1:])
-		keys <- len(mempool.watchedScriptKeys())
+		have <- mempool.HaveTransaction(tx.Hash())
 	})
 	go mempool.AddTransaction(bchutil.NewTx(intervalTx(script, 1)))
-	if n := expect(t, keys, "end of the callback"); n != 2 {
-		t.Fatalf("%d scripts are watched, want 2", n)
+	if !expect(t, have, "end of the callback") {
+		t.Fatal("the mempool doesn't have the transaction in its callback")
 	}
 }

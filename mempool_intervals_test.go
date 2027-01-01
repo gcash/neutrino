@@ -59,17 +59,19 @@ func mpIntervalMsgs(t *testing.T, seq uint32, txs []*wire.MsgTx) (*wire.MsgMpFil
 	if err != nil {
 		t.Fatalf("interval %d: %v", seq, err)
 	}
-	return &wire.MsgMpFilter{
-			FilterType:   wire.GCSFilterScripts,
-			Seq:          seq,
-			IntervalHash: hash,
-			TxCount:      uint32(len(txs)),
-			Data:         data,
-		}, &wire.MsgMpTxs{
-			FilterType: wire.GCSFilterScripts,
-			Seq:        seq,
-			Txs:        entries,
-		}
+	mpFilter := &wire.MsgMpFilter{
+		FilterType:   wire.GCSFilterScripts,
+		Seq:          seq,
+		IntervalHash: hash,
+		TxCount:      uint32(len(txs)),
+		Data:         data,
+	}
+	mpTxs := &wire.MsgMpTxs{
+		FilterType: wire.GCSFilterScripts,
+		Seq:        seq,
+		Txs:        entries,
+	}
+	return mpFilter, mpTxs
 }
 
 // intervalOf returns the messages for an interval of n transactions that pay

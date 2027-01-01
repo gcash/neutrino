@@ -84,11 +84,12 @@ type mempoolRequester struct {
 
 	// mtx guards the fields below.  entries are the scripts and the
 	// serialized outpoints we watch, as the filter of a mempool holds
-	// them, and fresh those that no request has looked for yet.  wanted is set while a request is wanted, and wants counts the
-	// times it was set, so that a request that comes while the peers are
-	// asked isn't taken as answered.  dropped holds the hosts of the peers
-	// that disconnected right after a request, and stalled when each peer
-	// that didn't answer one can be asked again.
+	// them, and fresh those that no request has looked for yet.  wanted is
+	// set while a request is wanted, and wants counts the times it was set,
+	// so that a request that comes while the peers are asked isn't taken as
+	// answered.  dropped holds the hosts of the peers that disconnected
+	// right after a request, and stalled when each peer that didn't answer
+	// one can be asked again.
 	mtx     sync.Mutex
 	entries map[string]struct{}
 	fresh   map[string]struct{}
@@ -125,15 +126,21 @@ func newMempoolRequester(peers func() []*ServerPeer, synced func() bool,
 // request adds entries, scripts and serialized outpoints, to those we watch,
 // and asks for the mempool.
 func (r *mempoolRequester) request(entries [][]byte) {
+	r.watch(entries)
+	r.want()
+}
+
+// watch adds entries to those we watch without asking for the mempool.  The next
+// request looks for them too.
+func (r *mempoolRequester) watch(entries [][]byte) {
 	r.mtx.Lock()
+	defer r.mtx.Unlock()
 	for _, entry := range entries {
 		if _, ok := r.entries[string(entry)]; !ok {
 			r.entries[string(entry)] = struct{}{}
 			r.fresh[string(entry)] = struct{}{}
 		}
 	}
-	r.mtx.Unlock()
-	r.want()
 }
 
 // entryList returns a copy of the entries we watch, so a caller can match a

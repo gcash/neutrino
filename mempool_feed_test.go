@@ -2,6 +2,7 @@ package neutrino
 
 import (
 	"errors"
+	"maps"
 	"net"
 	"slices"
 	"sync"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/gcash/bchd/chaincfg/chainhash"
 	"github.com/gcash/bchd/peer"
+	"github.com/gcash/bchd/txscript"
 	"github.com/gcash/bchd/wire"
 	"github.com/gcash/bchutil"
 	"github.com/gcash/bchutil/gcs"
@@ -223,7 +225,7 @@ func TestMempoolIntervalTxIDs(t *testing.T) {
 }
 
 // TestMempoolIntervalNoMatch checks that an interval fetched because its
-// filter matched, whose transactions hold nothing we watch, is reported, and
+// filter matched, whose transactions hold no key that did, is reported, and
 // that one that holds something, a small one, and one whose transactions
 // are only IDs are told apart.
 func TestMempoolIntervalNoMatch(t *testing.T) {
@@ -244,10 +246,11 @@ func TestMempoolIntervalNoMatch(t *testing.T) {
 	} {
 		m := newMempoolIntervals(10, func() [][]byte { return [][]byte{key[:]} },
 			func(*bchutil.Tx) {}, intervalClock)
-		lookups := 0
-		m.ours = func() func(wire.MpTx) bool {
-			lookups++
-			return func(wire.MpTx) bool { return test.ours }
+		m.holds = func(_ wire.MpTx, keys map[string]struct{}) bool {
+			if !maps.Equal(keys, keySet(key)) {
+				t.Errorf("%s: looked for %x", test.name, keys)
+			}
+			return test.ours
 		}
 		m.setFeed(1)
 		msg, reply := intervalOf(t, 1, test.n, watched, 1)
@@ -260,9 +263,6 @@ func TestMempoolIntervalNoMatch(t *testing.T) {
 		}
 		if err := m.onTxs(1, reply); !errors.Is(err, test.want) {
 			t.Errorf("%s: %v, want %v", test.name, err, test.want)
-		}
-		if lookups > 1 {
-			t.Errorf("%s: looked up what we watch %d times", test.name, lookups)
 		}
 	}
 }
@@ -550,73 +550,201 @@ func TestScriptFiltersKeepTxRelay(t *testing.T) {
 }
 
 // TestMempoolWatchEntries checks that a large interval is matched with the
-// addresses given to NotifyMempoolReceived too, and that a transaction paying
-// one of them is ours.
+// addresses given to NotifyMempoolReceived too, each once.
 func TestMempoolWatchEntries(t *testing.T) {
-	s := &ChainService{mempool: NewMempool(),
-		mempoolRequests: newMempoolRequester(nil, nil, nil)}
+	s, _ := newFeedTestService(t, &feedClock{now: time.Now()})
 	addr, err := bchutil.NewAddressPubKeyHash(make([]byte, 20), &s.chainParams)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.mempool.NotifyReceived([]bchutil.Address{addr})
+	s.NotifyMempoolReceived([]bchutil.Address{addr})
+	s.RequestMempoolFilter([]bchutil.Address{addr}, nil)
 	script := []byte{0x76, 0xa9, 0x14}
 	script = append(append(script, make([]byte, 20)...), 0x88, 0xac)
 	key := builder.ScriptKey(script)
-	if entries := s.mempoolWatchEntries(); len(entries) != 1 || string(entries[0]) != string(key[:]) {
+	if entries := s.mempoolIntervals.entries(); !sameEntries(entries, [][]byte{key[:]}) {
 		t.Fatalf("entries %x, want the address's script key", entries)
 	}
-	ours := s.mempoolOurs()
-	if !ours(mpTx(intervalTx(script, 1))) {
-		t.Error("a payment to a watched address isn't ours")
+}
+
+// keySet returns keys as the interval they matched holds them.
+func keySet(keys ...[32]byte) map[string]struct{} {
+	set := make(map[string]struct{})
+	for _, key := range keys {
+		set[string(key[:])] = struct{}{}
 	}
-	if ours(mpTx(intervalTx([]byte{0x51}, 2))) {
-		t.Error("a payment to another script is ours")
+	return set
+}
+
+// broadcast gives tx to SendTransaction.  The broadcaster is stopped, so it
+// sends nothing, and the transaction is one we broadcast all the same.
+func broadcast(t *testing.T, s *ChainService, tx *wire.MsgTx) {
+	t.Helper()
+	s.broadcaster = pushtx.NewBroadcaster(&pushtx.Config{})
+	s.broadcaster.Stop()
+	if err := s.SendTransaction(tx); err == nil {
+		t.Fatal("a stopped broadcaster took a transaction")
 	}
 }
 
-// mpTx returns tx as an interval holds it.
-func mpTx(tx *wire.MsgTx) wire.MpTx {
-	return wire.MpTx{Tx: tx, TxID: tx.TxHash()}
-}
-
-// TestMempoolOurs checks that a transaction we have isn't ours for that, that
-// one we broadcast is, also when only its ID is left, and that a spend from an address only given to
-// RequestMempoolFilter is, as the filter holds the script it spends.
-func TestMempoolOurs(t *testing.T) {
-	s := &ChainService{mempool: NewMempool(), filterType: wire.GCSFilterScripts,
-		mempoolRequests: newMempoolRequester(nil, nil, nil)}
+// TestMempoolTxHolds checks that a transaction holds a key by the script or
+// category of an output or the script an input spends, and no other, that one of
+// which only the ID is left holds the keys of the one we broadcast, and that one
+// we merely have and only know by its ID holds none.
+func TestMempoolTxHolds(t *testing.T) {
+	s := &ChainService{mempool: NewMempool()}
 	pubKey := append([]byte{0x02}, make([]byte, 32)...)
 	addr, err := bchutil.NewAddressPubKeyHash(bchutil.Hash160(pubKey), &s.chainParams)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.RequestMempoolFilter([]bchutil.Address{addr}, nil)
-
-	known := mpTx(intervalTx([]byte{0x51}, 1))
-	mined := wire.MpTx{TxID: known.TxID}
-	s.deliverMempoolTx(bchutil.NewTx(known.Tx))
-	if !s.mempool.HaveTransaction(&known.TxID) || s.mempoolOurs()(known) ||
-		s.mempoolOurs()(mined) {
-
-		t.Error("a transaction we only have is ours")
+	spent, err := txscript.PayToAddrScript(addr)
+	if err != nil {
+		t.Fatal(err)
 	}
+	paid, category := []byte{0x52, 0x4f}, [32]byte{7}
+	tx := intervalTx(paid, 1)
+	tx.TxIn[0].SignatureScript = append([]byte{byte(len(pubKey))}, pubKey...)
+	tx.TxOut[0].TokenData = wire.TokenData{CategoryID: category, Amount: 1, BitField: 0x10}
+	full, idOnly := wire.MpTx{Tx: tx, TxID: tx.TxHash()}, wire.MpTx{TxID: tx.TxHash()}
 
-	// A stopped broadcaster sends nothing, and the transaction is ours all
-	// the same.
-	s.broadcaster = pushtx.NewBroadcaster(&pushtx.Config{})
-	s.broadcaster.Stop()
-	if err := s.SendTransaction(known.Tx); err == nil {
-		t.Fatal("a stopped broadcaster took a transaction")
+	check := func(what string, mpTx wire.MpTx, sent bool) {
+		t.Helper()
+		for _, test := range []struct {
+			name string
+			key  [32]byte
+			want bool
+		}{
+			{"the script it pays", builder.ScriptKey(paid), sent},
+			{"its category", builder.CategoryKey(category), sent},
+			{"the script it spends", builder.ScriptKey(spent), sent},
+			{"another script", builder.ScriptKey([]byte{0x52, 0x50}), false},
+		} {
+			if got := s.mempoolTxHolds(mpTx, keySet(test.key)); got != test.want {
+				t.Errorf("%s holds %s: %v, want %v", what, test.name, got, test.want)
+			}
+		}
 	}
-	if !s.mempoolOurs()(known) || !s.mempoolOurs()(mined) {
-		t.Error("a transaction we broadcast isn't ours")
-	}
+	check("the transaction", full, true)
+	s.mempool.AddTransaction(bchutil.NewTx(tx))
+	check("the ID of one we have", idOnly, false)
+	broadcast(t, s, tx)
+	check("the ID of one we broadcast", idOnly, true)
+}
 
-	spend := intervalTx([]byte{0x51}, 2)
-	spend.TxIn[0].SignatureScript = append([]byte{byte(len(pubKey))}, pubKey...)
-	if !s.mempoolOurs()(mpTx(spend)) {
-		t.Error("a spend from a watched address isn't ours")
+// TestMempoolIntervalMadeUp checks that a feed that makes up an interval to learn
+// whether we watch a script is scored, also when it adds a transaction that is
+// known to be ours and leaves its scripts out of the filter, and that an honest
+// interval with that transaction isn't.
+func TestMempoolIntervalMadeUp(t *testing.T) {
+	s, _ := newFeedTestService(t, &feedClock{now: time.Now()})
+	sp, remote := connectFeedPeer(t, s)
+	s.offerMempoolFeed(sp)
+
+	// We watch probed, which the feed wants to know, and the address that
+	// it knows to be ours.
+	probed := []byte{0x52, 0x50}
+	key := builder.ScriptKey(probed)
+	s.mempoolRequests.request([][]byte{key[:]})
+	addr, err := bchutil.NewAddressPubKeyHash(make([]byte, 20), &s.chainParams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.NotifyMempoolReceived([]bchutil.Address{addr})
+	known, err := txscript.PayToAddrScript(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent, payment := intervalTx(known, 1), intervalTx(known, 2)
+	broadcast(t, s, sent)
+
+	seq := uint32(0)
+	for _, test := range []struct {
+		name   string
+		tx     *wire.MsgTx
+		idOnly bool
+		filter [][]byte
+		want   uint32
+	}{
+		{"nothing of ours", intervalTx([]byte{0x51}, 3), false, [][]byte{probed},
+			mpNoMatchBanScore},
+		{"a payment to us", payment, false, [][]byte{probed}, mpNoMatchBanScore},
+		{"our broadcast", sent, false, [][]byte{probed}, mpNoMatchBanScore},
+		{"the ID of our broadcast", sent, true, [][]byte{probed}, mpNoMatchBanScore},
+		{"a payment to us that the filter holds", payment, false, nil, 0},
+		{"our broadcast, which the filter holds", sent, false, nil, 0},
+		{"the ID of our broadcast, which the filter holds", sent, true, nil, 0},
+	} {
+		seq++
+		txs := []*wire.MsgTx{test.tx}
+		for i := range uint32(11) {
+			txs = append(txs, intervalTx([]byte{0x51}, 100*seq+i))
+		}
+		msg, reply := mpIntervalMsgs(t, seq, txs)
+		if test.filter != nil {
+			msg.Data = filterOf(t, &msg.IntervalHash, test.filter)
+		}
+		if test.idOnly {
+			reply.Txs[0].Tx = nil
+		}
+		before := sp.banScore.Int()
+		sp.OnMpFilter(sp.Peer, msg)
+		requireRun(t, expect(t, remote.getTxs, "getmptxs for "+test.name), seq, seq)
+		sp.OnMpTxs(sp.Peer, reply)
+		if got := sp.banScore.Int() - before; got != test.want {
+			t.Errorf("%s: ban score %d, want %d", test.name, got, test.want)
+		}
+	}
+}
+
+// filterOf returns a filter for the interval with the given hash that holds only
+// scripts.
+func filterOf(t *testing.T, hash *chainhash.Hash, scripts [][]byte) []byte {
+	t.Helper()
+	keys := make([][]byte, len(scripts))
+	for i, script := range scripts {
+		key := builder.ScriptKey(script)
+		keys[i] = key[:]
+	}
+	filter, err := gcs.BuildGCSFilter(builder.DefaultP, builder.DefaultM,
+		builder.DeriveKey(hash), keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := filter.NBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+// TestMempoolIntervalMatchedKeys checks that an interval holds each key that its
+// filter matches, wherever it is among those we watch, and no other.
+func TestMempoolIntervalMatchedKeys(t *testing.T) {
+	scripts := make([][]byte, 101)
+	entries := make([][]byte, len(scripts))
+	for i := range scripts {
+		scripts[i] = []byte{0x53, byte(i)}
+		key := builder.ScriptKey(scripts[i])
+		entries[i] = key[:]
+	}
+	m := newMempoolIntervals(10, func() [][]byte { return entries },
+		func(*bchutil.Tx) {}, intervalClock)
+	m.setFeed(1)
+	for seq, held := range [][]int{{}, {0}, {50}, {100}, {3, 4, 77}} {
+		msg, _ := intervalOf(t, uint32(seq), 12, []byte{0x51}, uint32(100*seq))
+		in := [][]byte{{0x52}}
+		want := make(map[string]struct{})
+		for _, i := range held {
+			in = append(in, scripts[i])
+			want[string(entries[i])] = struct{}{}
+		}
+		msg.Data = filterOf(t, &msg.IntervalHash, in)
+		mustOnFilter(t, m, 1, msg)
+		if got := m.intervals[uint32(seq)].matched; !maps.Equal(got, want) {
+			t.Errorf("filter with the scripts %v: %d keys matched, want %d", held,
+				len(got), len(want))
+		}
 	}
 }
 

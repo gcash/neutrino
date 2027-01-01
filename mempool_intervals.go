@@ -3,7 +3,6 @@ package neutrino
 import (
 	"errors"
 	"math/rand/v2"
-	"slices"
 	"sync"
 	"time"
 
@@ -62,10 +61,13 @@ import (
 // the same hash and count keeps the interval's state.  A different hash or
 // count, or an answer that does not match, means the peer is misbehaving.
 // So does, though less surely, an interval fetched because its filter
-// matched whose transactions hold nothing we watch: a feed can make up such
-// an interval to learn whether we watch a script.  At most mpIntervalsKept
-// intervals are remembered, which is as many as a node keeps; the oldest is
-// dropped whatever its state.
+// matched whose transactions hold none of the keys that matched: a feed can
+// make up such an interval to learn whether we watch a script.  That they hold
+// another key of ours doesn't count, as a feed that knows one can add a
+// transaction that holds it.  If it puts that key in the filter too, we ask for
+// the interval whatever else the filter holds, so it learns nothing.  At most
+// mpIntervalsKept intervals are remembered, which is as many as a node keeps;
+// the oldest is dropped whatever its state.
 //
 // No service bit or protocol version tells which nodes send these filters.
 // A feed has to prove it does by sending one, and until it has, peers keep
@@ -109,10 +111,11 @@ const (
 	mpTxsTries = 3
 
 	// mpNoMatchBanScore is added to the persistent ban score of a feed for
-	// an interval fetched on a match whose transactions hold nothing we
-	// watch, or that it never sent.  An honest feed sends one now and then, as a filter matches
-	// by chance and a transaction can be mined before we ask for it.  A
-	// feed that makes them up to probe what we watch is banned after ten.
+	// an interval fetched on a match whose transactions hold none of the
+	// keys that matched, or that it never sent.  An honest feed sends one
+	// now and then, as a filter matches by chance and a transaction can be
+	// mined before we ask for it.  A feed that makes them up to probe what
+	// we watch is banned after ten.
 	mpNoMatchBanScore = 10
 
 	// mpFeedProveWait is how long a feed that hasn't sent a filter yet
@@ -152,9 +155,9 @@ const (
 var errMpTxs = errors.New("mptxs does not match the interval the peer announced")
 
 // errMpTxsNoMatch is returned for an interval fetched because its filter
-// matched what we watch, whose transactions hold nothing of it.
+// matched keys we watch, whose transactions hold none of them.
 var errMpTxsNoMatch = errors.New("mptxs of an interval whose filter matched " +
-	"holds nothing we watch")
+	"holds nothing that matched")
 
 // intervalState is whether an announced interval is still to be downloaded,
 // has been asked for, or will not be asked for.
@@ -184,8 +187,9 @@ type mpInterval struct {
 	request *mpRequest
 	tries   int
 
-	// matched is whether it is downloaded because its filter matched.
-	matched bool
+	// matched holds the keys we watch that its filter matched, when it is
+	// downloaded for them, until it is done.
+	matched map[string]struct{}
 }
 
 // mpRequest is a getmptxs the feed hasn't finished answering.
@@ -210,11 +214,9 @@ type mempoolIntervals struct {
 	deliver func(tx *bchutil.Tx)
 	now     func() time.Time
 
-	// ours returns a function that reports whether a transaction of an
-	// interval, which can be only an ID, is one of ours or holds something
-	// we watch, as it is now, for the transactions of one interval.  When
-	// it is nil, every transaction does.
-	ours func() func(tx wire.MpTx) bool
+	// holds reports whether a transaction of an interval, which can be only
+	// an ID, holds one of keys.  When it is nil, every transaction does.
+	holds func(tx wire.MpTx, keys map[string]struct{}) bool
 
 	// feedID is the feed peer, or noFeed.  intervals are the ones it has
 	// announced that we still keep, and order is their sequence numbers as
@@ -454,7 +456,7 @@ func (m *mempoolIntervals) rotate(connected []int32) (int32, bool) {
 func (m *mempoolIntervals) countUnanswered() {
 	now := m.now()
 	for _, iv := range m.intervals {
-		if iv.state == intervalDone || !iv.matched {
+		if iv.state == intervalDone || len(iv.matched) == 0 {
 			continue
 		}
 		req := iv.request
@@ -537,9 +539,11 @@ func (m *mempoolIntervals) onFilter(peer int32, msg *wire.MsgMpFilter) error {
 		txCount: msg.TxCount,
 		state:   intervalDone,
 	}
-	if m.fetch(msg) {
+	if msg.TxCount >= m.floor {
+		iv.matched = m.matchedKeys(msg)
+	}
+	if msg.TxCount < m.floor || len(iv.matched) > 0 {
 		iv.state = intervalPending
-		iv.matched = msg.TxCount >= m.floor
 	}
 	m.remember(msg.Seq, iv)
 	if msg.Seq > m.newest {
@@ -548,29 +552,43 @@ func (m *mempoolIntervals) onFilter(peer int32, msg *wire.MsgMpFilter) error {
 	return nil
 }
 
-// fetch reports whether the interval is downloaded.  One below the floor
-// always is, and its filter is not read, so the request does not depend on
-// what we watch.  One at the floor or above is downloaded only when the
-// filter matches a script we watch.  A filter that cannot be read matches
-// nothing.
-func (m *mempoolIntervals) fetch(msg *wire.MsgMpFilter) bool {
-	if msg.TxCount < m.floor {
-		return true
-	}
-
-	// entries only reads the requester and the mempool, and neither calls
-	// anything with its lock held, so holding this lock across it cannot
-	// deadlock.
-	entries := m.entries()
-	if len(entries) == 0 {
-		return false
-	}
+// matchedKeys returns the keys we watch that the filter of an interval at the
+// floor or above matches.  Such an interval is downloaded only when there are
+// any.  One below the floor always is, and its filter is not read, so the
+// request does not depend on what we watch.  A filter that cannot be read
+// matches nothing.
+func (m *mempoolIntervals) matchedKeys(msg *wire.MsgMpFilter) map[string]struct{} {
 	filter, err := gcs.FromNBytes(builder.DefaultP, builder.DefaultM, msg.Data)
 	if err != nil || filter.N() == 0 {
-		return false
+		return nil
 	}
-	matched, err := filter.MatchAny(builder.DeriveKey(&msg.IntervalHash), entries)
-	return err == nil && matched
+
+	// entries only reads the requester, which calls nothing with its lock
+	// held, so holding this lock across it cannot deadlock.
+	matched := make(map[string]struct{})
+	addMatches(matched, filter, builder.DeriveKey(&msg.IntervalHash), m.entries())
+	return matched
+}
+
+// addMatches adds the entries that filter matches to matched.  A filter is read
+// from its start for each question, so it is asked about all entries at once,
+// and about each half of them while one matches.
+func addMatches(matched map[string]struct{}, filter *gcs.Filter,
+	key [gcs.KeySize]byte, entries [][]byte) {
+
+	if len(entries) == 0 {
+		return
+	}
+	if ok, err := filter.MatchAny(key, entries); err != nil || !ok {
+		return
+	}
+	if len(entries) == 1 {
+		matched[string(entries[0])] = struct{}{}
+		return
+	}
+	half := len(entries) / 2
+	addMatches(matched, filter, key, entries[:half])
+	addMatches(matched, filter, key, entries[half:])
 }
 
 // remember stores iv and drops the oldest interval past mpIntervalsKept,
@@ -590,13 +608,14 @@ func (m *mempoolIntervals) remember(seq uint32, iv *mpInterval) {
 // giveUp stops downloading an interval.  One the feed was asked for because its
 // filter matched counts as unanswered: the feed has learned of the match.
 func (m *mempoolIntervals) giveUp(iv *mpInterval) {
-	if iv.state != intervalDone && iv.matched &&
+	if iv.state != intervalDone && len(iv.matched) > 0 &&
 		(iv.state == intervalAsked || iv.tries > 0) {
 
 		m.unanswered++
 	}
 	iv.state = intervalDone
 	iv.request = nil
+	iv.matched = nil
 }
 
 // finish ends the oldest request: the feed sends nothing more for it.  What it
@@ -737,8 +756,8 @@ func (m *mempoolIntervals) runEnd(first uint32) uint32 {
 // be delivered.  The full transactions of an accepted answer are handed to
 // deliver without the lock held, and an entry that is only an ID is skipped.
 // It returns errMpTxsNoMatch, after delivering them, when the interval was
-// fetched because its filter matched and none of its transactions is one of
-// ours or holds something we watch.
+// fetched because its filter matched and none of its transactions holds a key
+// that did.
 func (m *mempoolIntervals) onTxs(peer int32, msg *wire.MsgMpTxs) error {
 	m.mtx.Lock()
 
@@ -767,8 +786,10 @@ func (m *mempoolIntervals) onTxs(peer int32, msg *wire.MsgMpTxs) error {
 	// The feed answers in order, so the requests before this one are
 	// finished, and so is this one with its last interval.
 	req := iv.request
+	matched := iv.matched
 	iv.state = intervalDone
 	iv.request = nil
+	iv.matched = nil
 	if !req.answered || msg.Seq > req.top {
 		req.answered, req.top = true, msg.Seq
 	}
@@ -778,7 +799,6 @@ func (m *mempoolIntervals) onTxs(peer int32, msg *wire.MsgMpTxs) error {
 	if msg.Seq == req.last {
 		m.finish()
 	}
-	matched, ours := iv.matched, m.ours
 	var txs []*bchutil.Tx
 	for i := range msg.Txs {
 		if msg.Txs[i].Tx != nil {
@@ -787,17 +807,16 @@ func (m *mempoolIntervals) onTxs(peer int32, msg *wire.MsgMpTxs) error {
 	}
 	m.mtx.Unlock()
 
-	// What we watch is looked for before the transactions are delivered,
-	// which makes them known.
-	holdsOurs := !matched || ours == nil
-	if !holdsOurs {
-		holdsOurs = slices.ContainsFunc(msg.Txs, ours())
-	}
 	for _, tx := range txs {
 		m.deliver(tx)
 	}
-	if !holdsOurs {
-		return errMpTxsNoMatch
+	if len(matched) == 0 || m.holds == nil {
+		return nil
 	}
-	return nil
+	for _, tx := range msg.Txs {
+		if m.holds(tx, matched) {
+			return nil
+		}
+	}
+	return errMpTxsNoMatch
 }
